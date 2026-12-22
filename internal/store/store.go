@@ -79,12 +79,19 @@ CREATE TABLE IF NOT EXISTS items (
     probed      INTEGER NOT NULL DEFAULT 0,
     seen_gen    INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX IF NOT EXISTS idx_items_parent ON items(parent);
 CREATE INDEX IF NOT EXISTS idx_items_root ON items(root_name);
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS sync_records (
+    kind  TEXT NOT NULL,
+    key   TEXT NOT NULL,
+    value TEXT NOT NULL,
+    rev   INTEGER NOT NULL,
+    PRIMARY KEY (kind, key)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_sync_records_rev ON sync_records(rev);
 `
 
 // additiveMigrations bring an older database schema up to date. Each ALTER is
@@ -100,9 +107,15 @@ var additiveMigrations = []string{
 var postMigrations = []string{
 	`CREATE INDEX IF NOT EXISTS idx_items_probed ON items(probed, is_dir)`,
 	// Covers the browse query's full ORDER BY, so listing a large directory is an
-	// index scan instead of a temporary b-tree sort.
+	// index scan instead of a temporary b-tree sort. It also covers parent-only
+	// lookups, making the legacy idx_items_parent redundant.
 	`CREATE INDEX IF NOT EXISTS idx_items_browse ON items(parent, is_dir DESC, name COLLATE NOCASE)`,
+	`DROP INDEX IF EXISTS idx_items_parent`,
 }
+
+// escapeURIPath escapes characters that have special meaning in SQLite file: URIs
+// so a data_dir containing '?', '#', or '%' does not silently drop PRAGMA params.
+var uriPathEscaper = strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23")
 
 // Open opens (creating if needed) the SQLite database at path and runs
 // migrations. WAL mode lets browse reads proceed concurrently with scan writes.
@@ -112,10 +125,13 @@ func Open(path string) (*Store, error) {
 			return nil, err
 		}
 	}
-	dsn := "file:" + path +
+	dsn := "file:" + uriPathEscaper.Replace(path) +
 		"?_pragma=journal_mode(WAL)" +
 		"&_pragma=busy_timeout(5000)" +
 		"&_pragma=synchronous(NORMAL)" +
+		// Cap WAL file growth after checkpoints so peak disk usage stays bounded
+		// on the NAS's small system partition.
+		"&_pragma=journal_size_limit(8388608)" +
 		// Pin the page cache instead of inheriting SQLite's default per
 		// connection: negative means KiB, so this is 2 MiB per connection and
 		// ~8 MiB total, budgeted rather than incidental on a 1 GB NAS.
@@ -272,6 +288,34 @@ func (s *Store) UpdateMetadata(path string, m Metadata) error {
 	return err
 }
 
+// DirMediaItems returns all non-directory items directly inside parent.
+func (s *Store) DirMediaItems(parent string) ([]Item, error) {
+	rows, err := s.db.Query(
+		`SELECT `+columns+` FROM items WHERE parent=? AND is_dir=0`, parent)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Item
+	for rows.Next() {
+		it, err := scanItem(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+// UpdateSidecars updates only the sidecar subtitle and artwork paths for an
+// existing item without resetting its probe state.
+func (s *Store) UpdateSidecars(path, subPath, artPath string) error {
+	_, err := s.db.Exec(
+		`UPDATE items SET sub_path=?, art_path=? WHERE path=?`,
+		subPath, artPath, path)
+	return err
+}
+
 // ResetFailedProbes re-queues every item whose probe previously failed. Called at
 // startup once ffprobe is known to be available, so a library indexed before
 // ffmpeg was installed recovers on the next run instead of staying blank forever.
@@ -348,7 +392,11 @@ func (s *Store) Children(parent string, offset, limit int, desc bool) ([]ChildRo
 	}
 	defer rows.Close()
 
-	out := make([]ChildRow, 0, min(limit, 256))
+	capHint := min(limit, 256)
+	if capHint < 0 {
+		capHint = 0
+	}
+	out := make([]ChildRow, 0, capHint)
 	for rows.Next() {
 		var r ChildRow
 		if r.Item, r.ChildCount, err = scanChildRow(rows); err != nil {
@@ -420,10 +468,17 @@ func (s *Store) DeleteSubtree(path string) (int64, error) {
 }
 
 // subtreeRange returns the half-open key range covering everything beneath path.
-// "\x7f" sorts above every printable character, bounding the "dir/" prefix.
+// Because path+sep ends with os.PathSeparator ('/' = 0x2F on Unix, '\\' = 0x5C on
+// Windows), using os.PathSeparator+1 ('0' = 0x30 / ']' = 0x5D) as the exclusive
+// upper bound covers all UTF-8 filenames (including non-ASCII bytes >= 0x80)
+// while excluding sibling prefixes such as "dir0" or "dir-2".
 func subtreeRange(path string) (lo, hi string) {
-	lo = path + string(os.PathSeparator)
-	return lo, lo + "\x7f"
+	sep := string(os.PathSeparator)
+	hiSep := string(os.PathSeparator + 1)
+	if strings.HasSuffix(path, sep) {
+		return path, path[:len(path)-len(sep)] + hiSep
+	}
+	return path + sep, path + hiSep
 }
 
 const columns = `path, parent, name, root_name, is_dir, class, mime, size, mtime, duration, resolution, sub_path, art_path, date_added, probed, seen_gen`

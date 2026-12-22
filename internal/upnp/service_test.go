@@ -289,6 +289,51 @@ func TestBrowseHonoursDescendingSort(t *testing.T) {
 	}
 }
 
+func TestServeMediaVanishedFileReturns404(t *testing.T) {
+	var samplePath string
+	srv, _, _ := buildTestServerWithLibrary(t, func(movies string) {
+		samplePath = filepath.Join(movies, "Sample.mp4")
+		writeFile(t, samplePath, samplePayload)
+	})
+	defer srv.Close()
+
+	folderDIDL := browse(t, srv.URL, browse(t, srv.URL, "0", "BrowseDirectChildren").Containers[0].ID, "BrowseDirectChildren")
+	mediaURL := folderDIDL.Items[0].Res[0].URL
+
+	if err := os.Remove(samplePath); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.Get(mediaURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("vanished media status = %d, want 404", resp.StatusCode)
+	}
+}
+
+func TestStubEventSubscribeReturnsSIDAndTimeout(t *testing.T) {
+	srv, _ := buildTestServer(t)
+	defer srv.Close()
+
+	req, _ := http.NewRequest("SUBSCRIBE", srv.URL+upnp.PathEvtContentDir, nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("SUBSCRIBE status = %d, want 200", resp.StatusCode)
+	}
+	if resp.Header.Get("SID") == "" {
+		t.Error("SUBSCRIBE response missing SID header")
+	}
+	if resp.Header.Get("TIMEOUT") == "" {
+		t.Error("SUBSCRIBE response missing TIMEOUT header")
+	}
+}
+
 // --- helpers ---
 
 type didlDoc struct {

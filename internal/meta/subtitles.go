@@ -76,6 +76,17 @@ func KindForPath(subPath string) string {
 	return kindForExt(filepath.Ext(subPath))
 }
 
+// IsSubtitlePath reports whether path has a recognised sidecar subtitle extension.
+func IsSubtitlePath(path string) bool {
+	ext := strings.ToLower(filepath.Ext(path))
+	for _, want := range subtitleExts {
+		if ext == want {
+			return true
+		}
+	}
+	return false
+}
+
 // kindForExt maps a subtitle file extension to a short kind token.
 func kindForExt(ext string) string {
 	switch strings.ToLower(ext) {

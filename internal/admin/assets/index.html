@@ -37,6 +37,7 @@
     padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--bg); }
   .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--off); }
   .dot.on { background: var(--ok); }
+  .dot.warn { background: #d97706; }
   .row { display: flex; align-items: center; justify-content: space-between; gap: 12px;
     padding: 10px 0; border-bottom: 1px solid var(--border); }
   .row:last-child { border-bottom: none; }
@@ -105,9 +106,12 @@ const $ = s => document.querySelector(s);
 const fmtDur = s => { s = Math.floor(s); const d=Math.floor(s/86400), h=Math.floor(s%86400/3600), m=Math.floor(s%3600/60);
   if (d) return d+"d "+h+"h"; if (h) return h+"h "+m+"m"; if (m) return m+"m"; return s+"s"; };
 
-function badge(label, on) {
-  return `<span class="badge"><span class="dot ${on?'on':''}"></span>${label}</span>`;
+function badge(label, state) {
+  const cls = state === 'warn' ? 'warn' : (state ? 'on' : '');
+  return `<span class="badge"><span class="dot ${cls}"></span>${label}</span>`;
 }
+
+let lastFoldersJSON = '';
 
 async function refreshStatus() {
   try {
@@ -115,8 +119,11 @@ async function refreshStatus() {
     $('#hdr').textContent = `v${s.version} · ${s.httpAddr} · up ${fmtDur(s.uptimeSeconds)}`;
     $('#libsize').textContent = s.librarySize;
     $('#foldercount').textContent = s.folders.length;
+    const watcherBadge = s.watcherActive
+      ? (s.watcherDegraded ? badge('Watcher degraded (inotify limit)', 'warn') : badge('Watcher live', true))
+      : badge('Watcher off', false);
     $('#badges').innerHTML =
-      badge(s.watcherActive ? 'Watcher live' : 'Watcher off', s.watcherActive) +
+      watcherBadge +
       badge('ffprobe (metadata)', s.ffprobe) +
       badge('ffmpeg (thumbnails)', s.ffmpeg) +
       (s.scanning ? `<span class="badge"><span class="spin"></span> scanning…</span>` : '');
@@ -125,6 +132,9 @@ async function refreshStatus() {
 }
 
 function renderFolders(folders) {
+  const key = JSON.stringify(folders);
+  if (key === lastFoldersJSON) return;
+  lastFoldersJSON = key;
   const el = $('#folders');
   if (!folders.length) { el.innerHTML = '<div class="msg">No folders configured yet — add one below.</div>'; return; }
   el.innerHTML = folders.map(f =>
@@ -138,26 +148,42 @@ function esc(s){ return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&l
 async function addFolder() {
   const name = $('#fname').value, path = $('#fpath').value;
   $('#foldermsg').className = 'msg'; $('#foldermsg').textContent = 'adding…';
-  const r = await fetch('admin/api/folders', { method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({ name, path }) });
-  const j = await r.json();
-  if (!r.ok) { $('#foldermsg').className = 'msg err'; $('#foldermsg').textContent = j.error || 'failed'; return; }
-  $('#fname').value=''; $('#fpath').value=''; $('#foldermsg').textContent = 'added — indexing…';
-  refreshStatus();
+  try {
+    const r = await fetch('admin/api/folders', { method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ name, path }) });
+    const j = await r.json();
+    if (!r.ok) { $('#foldermsg').className = 'msg err'; $('#foldermsg').textContent = j.error || 'failed'; return; }
+    $('#fname').value=''; $('#fpath').value=''; $('#foldermsg').textContent = 'added — indexing…';
+    lastFoldersJSON = '';
+    refreshStatus();
+  } catch (e) {
+    $('#foldermsg').className = 'msg err'; $('#foldermsg').textContent = 'request failed';
+  }
 }
 
 async function removeFolder(path) {
   if (!confirm('Remove this folder from the library?\n' + path)) return;
-  const r = await fetch('admin/api/folders?path=' + encodeURIComponent(path), { method:'DELETE' });
-  const j = await r.json();
-  if (!r.ok) { $('#foldermsg').className = 'msg err'; $('#foldermsg').textContent = j.error || 'failed'; return; }
-  refreshStatus();
+  try {
+    const r = await fetch('admin/api/folders?path=' + encodeURIComponent(path), { method:'DELETE' });
+    const j = await r.json();
+    if (!r.ok) { $('#foldermsg').className = 'msg err'; $('#foldermsg').textContent = j.error || 'failed'; return; }
+    lastFoldersJSON = '';
+    refreshStatus();
+  } catch (e) {
+    $('#foldermsg').className = 'msg err'; $('#foldermsg').textContent = 'request failed';
+  }
 }
 
 async function rescan() {
+  $('#rescanmsg').className = 'msg';
   $('#rescanmsg').textContent = 'rescan started…';
-  await fetch('admin/api/rescan', { method:'POST' });
-  setTimeout(() => { $('#rescanmsg').textContent = ''; refreshStatus(); }, 1500);
+  try {
+    const r = await fetch('admin/api/rescan', { method:'POST' });
+    if (!r.ok) { $('#rescanmsg').className = 'msg err'; $('#rescanmsg').textContent = 'rescan failed'; return; }
+    setTimeout(() => { $('#rescanmsg').textContent = ''; refreshStatus(); }, 1500);
+  } catch (e) {
+    $('#rescanmsg').className = 'msg err'; $('#rescanmsg').textContent = 'request failed';
+  }
 }
 
 async function refreshLogs() {
@@ -174,8 +200,11 @@ $('#rescanbtn').onclick = rescan;
 $('#fpath').addEventListener('keydown', e => { if (e.key === 'Enter') addFolder(); });
 
 refreshStatus(); refreshLogs();
-setInterval(refreshStatus, 3000);
-setInterval(refreshLogs, 4000);
+setInterval(() => { if (!document.hidden) refreshStatus(); }, 3000);
+setInterval(() => { if (!document.hidden) refreshLogs(); }, 4000);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) { refreshStatus(); refreshLogs(); }
+});
 </script>
 </body>
 </html>

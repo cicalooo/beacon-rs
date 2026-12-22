@@ -2,7 +2,14 @@ package library
 
 import (
 	"context"
+	"fmt"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
 	"log/slog"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -143,27 +150,62 @@ func (e *Enricher) ProcessBatch(ctx context.Context) (done, pending int) {
 // done would blank the item's duration permanently — most visibly for anyone who
 // installs ffmpeg *after* first run.
 func (e *Enricher) enrich(ctx context.Context, it store.Item) bool {
-	var duration, resolution string
+	var duration, resolution, subPath, artPath string
 	state := store.ProbeDone
-	if e.prober.Available() {
-		if info, err := e.prober.Probe(ctx, it.Path); err == nil {
-			duration = info.DurationHMS()
-			resolution = info.Resolution()
-		} else if ctx.Err() == nil {
-			e.log.Debug("probe failed", "path", it.Path, "err", err)
-			state = store.ProbeFailed
+
+	switch {
+	case strings.Contains(it.Class, "imageItem"):
+		// Decode image dimensions directly in-process (header-only, ~4 KB) to
+		// avoid spawning ffprobe subprocesses for photo collections.
+		if res, ok := probeImageDimensions(it.Path); ok {
+			resolution = res
+		} else if e.prober.Available() {
+			if info, err := e.prober.Probe(ctx, it.Path); err == nil {
+				resolution = info.Resolution()
+			} else if ctx.Err() == nil {
+				e.log.Debug("probe failed", "path", it.Path, "err", err)
+				state = store.ProbeFailed
+			} else {
+				return false
+			}
 		} else {
-			return false // shutting down; leave the item pending
+			state = store.ProbeFailed
 		}
-	} else {
-		// No ffprobe at all. Sidecar subtitles below still work, but the metadata
-		// is genuinely missing — queue it for retry once ffprobe shows up.
-		state = store.ProbeFailed
+	case strings.Contains(it.Class, "audioItem"):
+		if e.prober.Available() {
+			if info, err := e.prober.Probe(ctx, it.Path); err == nil {
+				duration = info.DurationHMS()
+			} else if ctx.Err() == nil {
+				e.log.Debug("probe failed", "path", it.Path, "err", err)
+				state = store.ProbeFailed
+			} else {
+				return false
+			}
+		} else {
+			state = store.ProbeFailed
+		}
+		artPath, _ = thumbs.FindPoster(it.Path)
+	default:
+		if e.prober.Available() {
+			if info, err := e.prober.Probe(ctx, it.Path); err == nil {
+				duration = info.DurationHMS()
+				resolution = info.Resolution()
+			} else if ctx.Err() == nil {
+				e.log.Debug("probe failed", "path", it.Path, "err", err)
+				state = store.ProbeFailed
+			} else {
+				return false // shutting down; leave the item pending
+			}
+		} else {
+			// No ffprobe at all. Sidecar subtitles below still work, but the metadata
+			// is genuinely missing — queue it for retry once ffprobe shows up.
+			state = store.ProbeFailed
+		}
+		subPath, _ = meta.FindSubtitle(it.Path)
+		// Resolved once here rather than on every browse, where it cost an os.ReadDir
+		// per item.
+		artPath, _ = thumbs.FindPoster(it.Path)
 	}
-	subPath, _ := meta.FindSubtitle(it.Path)
-	// Resolved once here rather than on every browse, where it cost an os.ReadDir
-	// per item.
-	artPath, _ := thumbs.FindPoster(it.Path)
 
 	if err := e.store.UpdateMetadata(it.Path, store.Metadata{
 		Duration:   duration,
@@ -179,4 +221,17 @@ func (e *Enricher) enrich(ctx context.Context, it store.Item) bool {
 		e.log.Debug("found subtitle", "media", it.Path, "subtitle", subPath)
 	}
 	return true
+}
+
+func probeImageDimensions(path string) (string, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	cfg, _, err := image.DecodeConfig(f)
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return "", false
+	}
+	return fmt.Sprintf("%dx%d", cfg.Width, cfg.Height), true
 }

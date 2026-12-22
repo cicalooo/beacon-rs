@@ -25,9 +25,15 @@ stop() {
     if [ -n "$pids" ]; then
         # shellcheck disable=SC2086
         kill $pids 2>/dev/null
-        # Give them a moment; escalate to KILL if still alive.
-        sleep 1
-        pids="$(find_pids)"
+        # Give them time to flush SQLite WAL and send SSDP byebye; escalate only
+        # if still alive after 10 seconds.
+        i=0
+        while [ "$i" -lt 10 ]; do
+            pids="$(find_pids)"
+            [ -z "$pids" ] && break
+            sleep 1
+            i=$((i + 1))
+        done
         if [ -n "$pids" ]; then
             # shellcheck disable=SC2086
             kill -9 $pids 2>/dev/null
@@ -36,6 +42,11 @@ stop() {
 }
 
 start() {
+    pids="$(find_pids)"
+    if [ -n "$pids" ]; then
+        echo "beacon already running (pid $pids)"
+        return 0
+    fi
     cd "$DIR" || exit 1
     nohup "$BIN" -config "$CFG" > "$LOG" 2>&1 &
     echo "beacon started (pid $!)"

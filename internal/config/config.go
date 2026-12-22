@@ -279,9 +279,15 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("index.write_settle_delay must not be negative, got %s", c.Index.WriteSettleDelay)
 	}
 
+	return ValidateFolders(c.Library.Folders)
+}
+
+// ValidateFolders checks a library folder list for empty paths, duplicate paths
+// or names, and nested folders.
+func ValidateFolders(folders []Folder) error {
 	seenPath := map[string]bool{}
 	seenName := map[string]bool{}
-	for _, f := range c.Library.Folders {
+	for _, f := range folders {
 		if f.Path == "" {
 			return fmt.Errorf("library folder %q has empty path", f.Name)
 		}
@@ -301,8 +307,8 @@ func (c *Config) Validate() error {
 
 	// Nested roots index the same files twice under two names, so each scan prunes
 	// the other's rows and both duplicate all the ffprobe work.
-	for _, a := range c.Library.Folders {
-		for _, b := range c.Library.Folders {
+	for _, a := range folders {
+		for _, b := range folders {
 			if a.Path == b.Path {
 				continue
 			}
@@ -348,25 +354,55 @@ func validUUID(s string) bool {
 	return true
 }
 
-// Save writes the config back to its file as TOML.
+// Save writes the config back to its file atomically as TOML.
 func (c *Config) Save() error {
 	if c.path == "" {
 		return fmt.Errorf("config has no path to save to")
 	}
-	if dir := filepath.Dir(c.path); dir != "" {
+	dir := filepath.Dir(c.path)
+	if dir != "" {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
 		}
 	}
-	f, err := os.Create(c.path)
+	mode := os.FileMode(0o644)
+	if fi, err := os.Stat(c.path); err == nil {
+		mode = fi.Mode().Perm()
+	}
+
+	f, err := os.CreateTemp(dir, ".beacon-config-*.tmp")
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	tmp := f.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+		}
+	}()
+
 	if _, err := f.WriteString(fileHeader); err != nil {
 		return err
 	}
-	return toml.NewEncoder(f).Encode(c)
+	if err := toml.NewEncoder(f).Encode(c); err != nil {
+		return err
+	}
+	if err := f.Chmod(mode); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, c.path); err != nil {
+		return err
+	}
+	committed = true
+	return nil
 }
 
 // Path returns the file this config was loaded from.

@@ -37,6 +37,8 @@ and rebuilt.
   plus `poster.jpg`/`folder.jpg`/same-name image detection.
 - **Web admin dashboard** — status, live folder management, manual rescan, and a
   recent-activity log, on the same port as the media server.
+- **Harbor sync** — several TVs running Harbor can share settings, watch history,
+  playlists and library folders through Beacon. Each TV chooses what it shares.
 - **Tiny footprint** — one static, cgo-free binary; pure-Go SQLite; bounded
   worker pools tuned for 1 GB RAM. Uses the NAS's system `ffmpeg`/`ffprobe`.
 
@@ -72,8 +74,10 @@ On the NAS:
    warning).
 3. A **Beacon** icon appears on the ADM desktop and opens the dashboard.
 
-The package installs to `/usr/local/AppCentral/Beacon/`, seeds a default config
-on first launch, and starts automatically on boot.
+The package installs to `/usr/local/AppCentral/Beacon/` and starts automatically on
+boot. A new install watches no folders until you add them in the web dashboard.
+Installing a newer package over an existing one keeps your folders, server ID,
+library and Harbor sync data; removing the app deletes them.
 
 > Packaging notes: `config.json` `firmware` must be two-component `major.minor`
 > (e.g. `4.0`), and the architecture is `arm64`, matching your installed apps.
@@ -105,11 +109,17 @@ first run. Key settings: watched folders, HTTP port (default `8322`; `0`
 auto-picks a free one), worker count, scan intervals, and `ffprobe`/`ffmpeg`
 paths (auto-detected by default). See the example file for everything.
 
+- **Watched folders, sidecars, and `inotify` limits:** see [`docs/FOLDERS.md`](docs/FOLDERS.md).
+- **1 GB RAM defaults & audit notes:** Beacon sets a 128 MiB soft memory limit
+  (`GOMEMLIMIT` overrides it), caps SQLite WAL growth at 8 MiB, runs `ffmpeg`
+  single-threaded, reads JPEG/PNG/GIF dimensions in-process, and periodically
+  sweeps cached thumbnails. See [`docs/AUDIT.md`](docs/AUDIT.md).
+
 ## Web dashboard
 
 Browse to `http://<nas-ip>:8322/`:
 
-- library size and engine health (watcher / ffprobe / ffmpeg badges),
+- library size and engine health (watcher / degraded-watch / ffprobe / ffmpeg badges),
 - add or remove watched folders live (no restart),
 - trigger a rescan,
 - view recent log lines.
@@ -125,6 +135,21 @@ trusted LAN. Two limits keep that from being a blank cheque:
   Beacon at `/` and stream the whole NAS.
 
 Anyone on the LAN can still *read* status and recent log lines.
+
+### Harbor sync API
+
+`/admin/api/sync` stores small JSON records for Harbor TVs in `beacon.db`. Beacon
+does not interpret them.
+
+- `GET ?since=<rev>` returns `{epoch, rev, more, records:[{kind, key, value, rev}]}`.
+- `POST {epoch, rev, records:[{kind, key, value}]}` stores changes. It answers `409`
+  if another TV wrote after that `rev`: pull, merge, and post again. A `null` value
+  is a deletion.
+- `epoch` changes if the database is recreated, so TVs know to start over.
+
+Like the dashboard it has no login, so anyone on the LAN can read what the TVs
+share. Harbor therefore keeps its TMDB sign-in out of sync unless you turn that on,
+and never sends SMB passwords.
 
 ## Troubleshooting
 
@@ -181,7 +206,8 @@ internal/
   admin/         embedded web dashboard + JSON API
   server/        wires it all together
 packaging/apkg/  ASUSTOR package control files (config.json, start-stop.sh, …)
-scripts/         deploy.ps1, package.ps1, beaconctl.sh
+docs/            folder guide (FOLDERS.md) and 1 GB NAS audit notes (AUDIT.md)
+scripts/         build.sh, deploy.ps1, package.ps1, beaconctl.sh
 ```
 
 ## How it works (brief)

@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+
+	"beacon/internal/store"
 )
 
 //go:embed assets/index.html
@@ -44,6 +46,8 @@ type Controller interface {
 	AddFolder(name, path string) error
 	RemoveFolder(path string) error
 	Logs() []string
+	SyncChanges(since int64, limit int) (store.SyncState, []store.SyncRecord, bool, error)
+	SyncPush(from store.SyncState, recs []store.SyncRecord) (store.SyncState, error)
 }
 
 // Handler is the admin HTTP handler (dashboard + API).
@@ -63,6 +67,8 @@ func New(ctrl Controller, log *slog.Logger) *Handler {
 	h.mux.HandleFunc("POST /admin/api/folders", guard(h.postFolder))
 	h.mux.HandleFunc("DELETE /admin/api/folders", guard(h.deleteFolder))
 	h.mux.HandleFunc("GET /admin/api/logs", h.getLogs)
+	h.mux.HandleFunc("GET /admin/api/sync", h.getSync)
+	h.mux.HandleFunc("POST /admin/api/sync", guard(h.postSync))
 	return h
 }
 
@@ -105,7 +111,7 @@ func sameOrigin(r *http.Request) bool {
 			if err != nil {
 				return false
 			}
-			return u.Host == r.Host
+			return u.Host != "" && strings.EqualFold(u.Host, r.Host)
 		}
 		return true // not a browser-initiated cross-site request
 	}
@@ -113,7 +119,7 @@ func sameOrigin(r *http.Request) bool {
 	if err != nil {
 		return false
 	}
-	return u.Host == r.Host
+	return u.Host != "" && strings.EqualFold(u.Host, r.Host)
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) { h.mux.ServeHTTP(w, r) }

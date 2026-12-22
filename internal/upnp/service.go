@@ -1,6 +1,7 @@
 package upnp
 
 import (
+	"errors"
 	"log/slog"
 	"net/http"
 	"os"
@@ -132,7 +133,16 @@ func (h *Handler) serveContentDirControl(w http.ResponseWriter, r *http.Request)
 }
 
 func (h *Handler) stubEvent(w http.ResponseWriter, r *http.Request) {
-	// Reply 200 to SUBSCRIBE/UNSUBSCRIBE without maintaining subscriptions.
+	// Reply 200 to SUBSCRIBE/UNSUBSCRIBE without maintaining subscriptions,
+	// including the SID and TIMEOUT headers required by GENA clients.
+	if r.Method == "SUBSCRIBE" {
+		sid := r.Header.Get("SID")
+		if sid == "" {
+			sid = "uuid:00000000-0000-0000-0000-000000000001"
+		}
+		w.Header().Set("SID", sid)
+		w.Header().Set("TIMEOUT", "Second-1800")
+	}
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -150,6 +160,10 @@ func (h *Handler) serveMedia(w http.ResponseWriter, r *http.Request) {
 	}
 	f, err := os.Open(path)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			http.NotFound(w, r)
+			return
+		}
 		http.Error(w, "cannot open file", http.StatusInternalServerError)
 		return
 	}

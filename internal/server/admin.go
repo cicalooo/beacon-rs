@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -8,6 +9,7 @@ import (
 
 	"beacon/internal/admin"
 	"beacon/internal/config"
+	"beacon/internal/store"
 )
 
 // The Server implements admin.Controller to back the dashboard.
@@ -75,13 +77,25 @@ func (s *Server) invalidateCount() {
 
 // Rescan triggers a background full scan.
 func (s *Server) Rescan() {
-	if s.rootCtx != nil {
-		s.goTracked(func() { s.runScan(s.rootCtx) })
+	s.mu.Lock()
+	ctx := s.rootCtx
+	s.mu.Unlock()
+	if ctx != nil {
+		s.goTracked(func() { s.runScan(ctx) })
 	}
 }
 
 // Logs returns the recent log lines retained in memory.
 func (s *Server) Logs() []string { return s.logRing.Lines() }
+
+// SyncChanges and SyncPush share Harbor TVs' settings and watch history.
+func (s *Server) SyncChanges(since int64, limit int) (store.SyncState, []store.SyncRecord, bool, error) {
+	return s.store.SyncChanges(since, limit)
+}
+
+func (s *Server) SyncPush(from store.SyncState, recs []store.SyncRecord) (store.SyncState, error) {
+	return s.store.SyncPush(from, recs)
+}
 
 // AddFolder validates and adds a media folder, then applies it live.
 func (s *Server) AddFolder(name, path string) error {
@@ -130,9 +144,23 @@ func (s *Server) AddFolder(name, path string) error {
 	newFolders := make([]config.Folder, len(s.cfg.Library.Folders))
 	copy(newFolders, s.cfg.Library.Folders)
 	newFolders = append(newFolders, config.Folder{Name: name, Path: abs})
+	if err := config.ValidateFolders(newFolders); err != nil {
+		s.mu.Unlock()
+		return err
+	}
+
+	old := s.cfg.Library.Folders
+	s.cfg.Library.Folders = newFolders
+	if err := s.cfg.Save(); err != nil {
+		s.cfg.Library.Folders = old
+		s.mu.Unlock()
+		return fmt.Errorf("save config: %w", err)
+	}
+	rootCtx := s.rootCtx
 	s.mu.Unlock()
 
-	return s.applyFolders(newFolders)
+	s.applyRuntimeFolders(newFolders, nil, rootCtx)
+	return nil
 }
 
 // RemoveFolder removes a media folder (matched by path) and applies it live.
@@ -148,39 +176,40 @@ func (s *Server) RemoveFolder(path string) error {
 		}
 		newFolders = append(newFolders, f)
 	}
-	s.mu.Unlock()
 	if !found {
+		s.mu.Unlock()
 		return fmt.Errorf("folder not found: %s", path)
 	}
-	return s.applyFolders(newFolders)
-}
-
-// applyFolders persists the new folder set, purges removed roots, re-points the
-// indexer/watcher and kicks off a rescan.
-func (s *Server) applyFolders(newFolders []config.Folder) error {
-	s.mu.Lock()
 	old := s.cfg.Library.Folders
 	s.cfg.Library.Folders = newFolders
 	if err := s.cfg.Save(); err != nil {
-		s.cfg.Library.Folders = old // roll back on failure
+		s.cfg.Library.Folders = old
 		s.mu.Unlock()
 		return fmt.Errorf("save config: %w", err)
 	}
 	removed := removedFolders(old, newFolders)
+	rootCtx := s.rootCtx
 	s.mu.Unlock()
 
+	s.applyRuntimeFolders(newFolders, removed, rootCtx)
+	return nil
+}
+
+// applyRuntimeFolders updates the indexer, purges removed roots, restarts the
+// watcher, and kicks off a rescan.
+func (s *Server) applyRuntimeFolders(newFolders, removed []config.Folder, rootCtx context.Context) {
 	s.indexer.SetRoots(foldersToRoots(newFolders))
 	for _, f := range removed {
 		if n, err := s.store.DeleteSubtree(f.Path); err == nil && n > 0 {
 			s.log.Info("removed folder from library", "path", f.Path, "rows", n)
 		}
 	}
-	if s.rootCtx != nil {
-		s.startWatcher(s.rootCtx)
-		go s.runScan(s.rootCtx)
+	s.invalidateCount()
+	if rootCtx != nil {
+		s.startWatcher(rootCtx)
+		s.goTracked(func() { s.runScan(rootCtx) })
 	}
 	s.cd.BumpUpdateID()
-	return nil
 }
 
 // uniqueNameLocked returns a folder name not already in use (caller holds mu).

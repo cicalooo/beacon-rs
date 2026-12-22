@@ -284,16 +284,58 @@ func TestDeleteSubtree(t *testing.T) {
 	st.Put(Item{Path: dir, Parent: sep + "m", Name: "sub", RootName: "M", IsDir: true})
 	st.Put(Item{Path: dir + sep + "x.mp4", Parent: dir, Name: "x.mp4", RootName: "M"})
 	st.Put(Item{Path: dir + sep + "deep" + sep + "y.mp4", Parent: dir + sep + "deep", Name: "y.mp4", RootName: "M"})
+	st.Put(Item{Path: dir + sep + "Épisode.mp4", Parent: dir, Name: "Épisode.mp4", RootName: "M"})
+	st.Put(Item{Path: dir + sep + "日本語.mkv", Parent: dir, Name: "日本語.mkv", RootName: "M"})
 	st.Put(Item{Path: sep + "m" + sep + "keep.mp4", Parent: sep + "m", Name: "keep.mp4", RootName: "M"})
+	st.Put(Item{Path: dir + "0" + sep + "keep.mp4", Parent: dir + "0", Name: "keep.mp4", RootName: "M"})
+	st.Put(Item{Path: dir + "-2" + sep + "keep.mp4", Parent: dir + "-2", Name: "keep.mp4", RootName: "M"})
 
 	n, err := st.DeleteSubtree(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n != 3 {
-		t.Errorf("DeleteSubtree removed %d rows, want 3 (dir + 2 descendants)", n)
+	if n != 5 {
+		t.Errorf("DeleteSubtree removed %d rows, want 5 (dir + 4 descendants incl. UTF-8)", n)
 	}
-	if _, err := st.Get(sep + "m" + sep + "keep.mp4"); err != nil {
-		t.Error("sibling outside the subtree was wrongly deleted")
+	for _, keep := range []string{
+		sep + "m" + sep + "keep.mp4",
+		dir + "0" + sep + "keep.mp4",
+		dir + "-2" + sep + "keep.mp4",
+	} {
+		if _, err := st.Get(keep); err != nil {
+			t.Errorf("sibling outside the subtree %q was wrongly deleted: %v", keep, err)
+		}
+	}
+}
+
+func TestChildrenNegativeLimitDoesNotPanic(t *testing.T) {
+	st := openTemp(t)
+	sep := string(filepath.Separator)
+	parent := sep + "m"
+	st.Put(Item{Path: parent + sep + "a.mp4", Parent: parent, Name: "a.mp4", RootName: "M"})
+
+	rows, err := st.Children(parent, 0, -1, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Errorf("Children with limit=-1 returned %d rows, want 1", len(rows))
+	}
+}
+
+func TestOpenEscapesURIReservedChars(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data#1?test%dir")
+	st, err := Open(filepath.Join(dir, "beacon.db"))
+	if err != nil {
+		t.Fatalf("Open failed on path with URI-reserved chars: %v", err)
+	}
+	defer st.Close()
+
+	var mode string
+	if err := st.db.QueryRow(`PRAGMA journal_mode`).Scan(&mode); err != nil {
+		t.Fatal(err)
+	}
+	if mode != "wal" {
+		t.Errorf("journal_mode = %q, want wal (URI pragmas were dropped)", mode)
 	}
 }

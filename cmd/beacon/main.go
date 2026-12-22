@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"runtime/debug"
 	"syscall"
 
 	"beacon/internal/config"
@@ -36,6 +37,11 @@ func run() error {
 	if *showVersion {
 		fmt.Printf("beacon %s (%s/%s)\n", version, runtime.GOOS, runtime.GOARCH)
 		return nil
+	}
+
+	// Keep GC proactive on 1 GB RAM NAS devices unless the caller set GOMEMLIMIT.
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(128 << 20)
 	}
 
 	cfg, err := config.Load(*configPath)

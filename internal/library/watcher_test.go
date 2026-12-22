@@ -195,3 +195,98 @@ func TestWatcherReleasesDescendantWatches(t *testing.T) {
 	waitFor(t, func() bool { return watchedCount() == 1 }, 4*time.Second,
 		"descendant watches to be released, leaving only the root")
 }
+
+func TestWatcherIgnoresHiddenFilesAndDirs(t *testing.T) {
+	dir := t.TempDir()
+	movies := filepath.Join(dir, "movies")
+	if err := os.MkdirAll(movies, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(filepath.Join(dir, "beacon.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+
+	roots := []Root{{Name: "Movies", Path: movies}}
+	w := NewWatcher(st, roots, 60*time.Millisecond, discardLog(), nil, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = w.Run(ctx) }()
+	time.Sleep(250 * time.Millisecond)
+
+	hiddenFile := filepath.Join(movies, ".hidden.mp4")
+	write(t, hiddenFile)
+	hiddenDir := filepath.Join(movies, ".Recycle")
+	if err := os.MkdirAll(hiddenDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(hiddenDir, "Deleted.mp4"))
+
+	visibleFile := filepath.Join(movies, "Visible.mp4")
+	write(t, visibleFile)
+
+	waitFor(t, func() bool {
+		_, err := st.Get(visibleFile)
+		return err == nil
+	}, 4*time.Second, "visible file to be indexed")
+
+	if _, err := st.Get(hiddenFile); err == nil {
+		t.Error("hidden file was wrongly indexed by watcher")
+	}
+	if _, err := st.Get(filepath.Join(hiddenDir, "Deleted.mp4")); err == nil {
+		t.Error("file inside hidden directory was wrongly indexed by watcher")
+	}
+}
+
+func TestWatcherRefreshesSidecarsInRealTime(t *testing.T) {
+	dir := t.TempDir()
+	movies := filepath.Join(dir, "movies")
+	if err := os.MkdirAll(movies, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	movie := filepath.Join(movies, "Movie.mp4")
+	write(t, movie)
+
+	st, err := store.Open(filepath.Join(dir, "beacon.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+
+	roots := []Root{{Name: "Movies", Path: movies}}
+	ix := NewIndexer(st, roots, discardLog())
+	if err := ix.FullScan(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	w := NewWatcher(st, roots, 60*time.Millisecond, discardLog(), nil, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = w.Run(ctx) }()
+	time.Sleep(250 * time.Millisecond)
+
+	sub := filepath.Join(movies, "Movie.en.srt")
+	poster := filepath.Join(movies, "poster.jpg")
+	write(t, sub)
+	write(t, poster)
+
+	waitFor(t, func() bool {
+		it, err := st.Get(movie)
+		return err == nil && it.SubPath == sub && it.ArtPath == poster
+	}, 4*time.Second, "sidecar subtitle and poster to attach in real time")
+
+	if err := os.Remove(sub); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(poster); err != nil {
+		t.Fatal(err)
+	}
+
+	waitFor(t, func() bool {
+		it, err := st.Get(movie)
+		return err == nil && it.SubPath == "" && it.ArtPath == ""
+	}, 4*time.Second, "removed sidecar subtitle and poster to clear in real time")
+}

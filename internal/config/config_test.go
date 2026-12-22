@@ -236,3 +236,43 @@ func TestValidateAcceptsSiblingFolders(t *testing.T) {
 		t.Errorf("sibling folders should be valid, got %v", err)
 	}
 }
+
+func TestSaveIsAtomicAndLeavesNoTempFiles(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "beacon.toml")
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg.Server.FriendlyName = "Updated NAS"
+	if err := cfg.Save(); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "beacon.toml" {
+		t.Errorf("unexpected files in config dir after Save: %v", entries)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Errorf("file mode = %o, want 0600", fi.Mode().Perm())
+	}
+	reloaded, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Server.FriendlyName != "Updated NAS" {
+		t.Errorf("FriendlyName = %q, want Updated NAS", reloaded.Server.FriendlyName)
+	}
+}

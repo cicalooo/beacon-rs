@@ -15,7 +15,9 @@ import (
 	"github.com/fsnotify/fsnotify"
 
 	"beacon/internal/content"
+	"beacon/internal/meta"
 	"beacon/internal/store"
+	"beacon/internal/thumbs"
 )
 
 // Watcher is Tier 1 of the auto-update engine: it watches the media folders in
@@ -37,9 +39,12 @@ type Watcher struct {
 	onChange    func()
 	onDesync    func()
 
-	fsw    *fsnotify.Watcher
-	mu     sync.Mutex
-	timers map[string]*time.Timer
+	fsw           *fsnotify.Watcher
+	mu            sync.Mutex
+	stopped       bool
+	timers        map[string]*time.Timer
+	sidecarTimers map[string]*time.Timer
+	timerWg       sync.WaitGroup
 
 	// watched tracks the directories we hold inotify watches on, so a removed or
 	// renamed directory can have its descendants' watches released too — fsnotify
@@ -80,7 +85,8 @@ func NewWatcher(st *store.Store, roots []Root, settleDelay time.Duration, log *s
 	}
 	return &Watcher{
 		store: st, roots: abs, settleDelay: settleDelay, log: log,
-		onChange: onChange, onDesync: onDesync, timers: map[string]*time.Timer{},
+		onChange: onChange, onDesync: onDesync,
+		timers: map[string]*time.Timer{}, sidecarTimers: map[string]*time.Timer{},
 		watched: map[string]bool{}, trees: make(chan string, treeQueueDepth),
 	}
 }
@@ -103,7 +109,10 @@ func (w *Watcher) Run(ctx context.Context) error {
 
 	watched, failed := 0, 0
 	for _, r := range w.roots {
-		n, f := w.addWatchesRecursive(r.Path)
+		if ctx.Err() != nil {
+			return nil
+		}
+		n, f := w.addWatchesRecursive(ctx, r.Path)
 		watched += n
 		failed += f
 	}
@@ -120,8 +129,10 @@ func (w *Watcher) Run(ctx context.Context) error {
 			case <-ctx.Done():
 				return
 			case dir := <-w.trees:
-				w.indexTree(dir)
-				w.onChange()
+				w.indexTree(ctx, dir)
+				if ctx.Err() == nil {
+					w.onChange()
+				}
 			}
 		}
 	}()
@@ -152,18 +163,41 @@ func (w *Watcher) Run(ctx context.Context) error {
 	}
 }
 
-// stopAllTimers cancels every pending settle timer.
+// stopAllTimers cancels every pending settle timer and waits for any active
+// timer callbacks to finish so none can touch the store after Run returns.
 func (w *Watcher) stopAllTimers() {
 	w.mu.Lock()
-	defer w.mu.Unlock()
+	w.stopped = true
 	for path, t := range w.timers {
 		t.Stop()
 		delete(w.timers, path)
 	}
+	for dir, t := range w.sidecarTimers {
+		t.Stop()
+		delete(w.sidecarTimers, dir)
+	}
+	w.mu.Unlock()
+	w.timerWg.Wait()
+}
+
+func (w *Watcher) isHidden(path string) bool {
+	for _, r := range w.roots {
+		if path == r.Path {
+			return false
+		}
+	}
+	return strings.HasPrefix(filepath.Base(path), ".")
+}
+
+func isSidecarPath(path string) bool {
+	return meta.IsSubtitlePath(path) || thumbs.IsPosterCandidate(path)
 }
 
 // handleEvent translates one filesystem event into store changes.
 func (w *Watcher) handleEvent(ev fsnotify.Event) {
+	if w.isHidden(ev.Name) {
+		return
+	}
 	switch {
 	case ev.Op&fsnotify.Create != 0:
 		fi, err := os.Stat(ev.Name)
@@ -185,10 +219,16 @@ func (w *Watcher) handleEvent(ev fsnotify.Event) {
 			}
 		} else {
 			w.scheduleIndex(ev.Name)
+			if isSidecarPath(ev.Name) {
+				w.scheduleSidecarRefresh(filepath.Dir(ev.Name))
+			}
 		}
 
 	case ev.Op&fsnotify.Write != 0:
 		w.scheduleIndex(ev.Name)
+		if isSidecarPath(ev.Name) {
+			w.scheduleSidecarRefresh(filepath.Dir(ev.Name))
+		}
 
 	case ev.Op&(fsnotify.Remove|fsnotify.Rename) != 0:
 		// Removed or moved away: drop it (and any descendants) from the index.
@@ -199,6 +239,9 @@ func (w *Watcher) handleEvent(ev fsnotify.Event) {
 			w.log.Info("removed from library", "path", ev.Name, "rows", n)
 			w.onChange()
 		}
+		if isSidecarPath(ev.Name) {
+			w.scheduleSidecarRefresh(filepath.Dir(ev.Name))
+		}
 	}
 }
 
@@ -208,16 +251,91 @@ func (w *Watcher) handleEvent(ev fsnotify.Event) {
 func (w *Watcher) scheduleIndex(path string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if t, ok := w.timers[path]; ok {
-		t.Reset(w.settleDelay)
+	if w.stopped {
 		return
 	}
-	w.timers[path] = time.AfterFunc(w.settleDelay, func() {
+	if t, ok := w.timers[path]; ok {
+		if t.Reset(w.settleDelay) {
+			return
+		}
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(w.settleDelay, func() {
 		w.mu.Lock()
-		delete(w.timers, path)
+		if w.stopped {
+			w.mu.Unlock()
+			return
+		}
+		if w.timers[path] == timer {
+			delete(w.timers, path)
+		}
+		w.timerWg.Add(1)
 		w.mu.Unlock()
+		defer w.timerWg.Done()
 		w.indexFile(path)
 	})
+	w.timers[path] = timer
+}
+
+// scheduleSidecarRefresh debounces per-directory sidecar subtitle/poster updates
+// when a subtitle or poster file is created, modified, or removed.
+func (w *Watcher) scheduleSidecarRefresh(dir string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.stopped {
+		return
+	}
+	if t, ok := w.sidecarTimers[dir]; ok {
+		if t.Reset(w.settleDelay) {
+			return
+		}
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(w.settleDelay, func() {
+		w.mu.Lock()
+		if w.stopped {
+			w.mu.Unlock()
+			return
+		}
+		if w.sidecarTimers[dir] == timer {
+			delete(w.sidecarTimers, dir)
+		}
+		w.timerWg.Add(1)
+		w.mu.Unlock()
+		defer w.timerWg.Done()
+		w.refreshSidecars(dir)
+	})
+	w.sidecarTimers[dir] = timer
+}
+
+func (w *Watcher) refreshSidecars(dir string) {
+	items, err := w.store.DirMediaItems(dir)
+	if err != nil || len(items) == 0 {
+		return
+	}
+	changed := false
+	for _, it := range items {
+		if strings.Contains(it.Class, "imageItem") {
+			continue
+		}
+		var subPath string
+		if !strings.Contains(it.Class, "audioItem") {
+			subPath, _ = meta.FindSubtitle(it.Path)
+		}
+		artPath, _ := thumbs.FindPoster(it.Path)
+		if subPath == it.SubPath && artPath == it.ArtPath {
+			continue
+		}
+		if err := w.store.UpdateSidecars(it.Path, subPath, artPath); err != nil {
+			w.log.Warn("sidecar update failed", "path", it.Path, "err", err)
+			continue
+		}
+		changed = true
+	}
+	if changed {
+		w.log.Info("updated sidecar metadata", "dir", dir)
+		w.onChange()
+	}
 }
 
 func (w *Watcher) cancelTimer(path string) {
@@ -293,41 +411,92 @@ func (w *Watcher) indexDir(path string, fi os.FileInfo) {
 
 // indexTree indexes a directory and everything under it, adding watches for
 // every directory encountered. Used when a whole folder appears at once.
-func (w *Watcher) indexTree(dir string) {
+func (w *Watcher) indexTree(ctx context.Context, dir string) {
 	failed := 0
+	now := time.Now().Unix()
+	batch := make([]store.Item, 0, scanBatchSize)
+	flush := func() {
+		if len(batch) == 0 {
+			return
+		}
+		if err := w.store.PutBatch(batch); err != nil {
+			w.log.Warn("watcher tree batch write failed", "dir", dir, "items", len(batch), "err", err)
+		}
+		batch = batch[:0]
+	}
+	add := func(it store.Item) {
+		batch = append(batch, it)
+		if len(batch) >= scanBatchSize {
+			flush()
+		}
+	}
+
 	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil {
 			return nil
 		}
 		name := d.Name()
-		if p != dir && strings.HasPrefix(name, ".") {
+		if w.isHidden(p) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
+			return nil
+		}
+		if d.IsDir() {
+			fi, err := d.Info()
+			if err != nil {
+				return nil
+			}
+			if root, ok := w.rootFor(p); ok {
+				parent := filepath.Dir(p)
+				itemName := fi.Name()
+				if p == root.Path {
+					parent = store.RootParent
+					itemName = root.Name
+				}
+				add(store.Item{
+					Path: p, Parent: parent, Name: itemName, RootName: root.Name,
+					IsDir: true, MTime: fi.ModTime().Unix(), DateAdded: now, SeenGen: now,
+				})
+			}
+			if !w.addWatch(p) {
+				failed++
+			}
+			return nil
+		}
+
+		class, mime, ok := content.Classify(name)
+		if !ok {
 			return nil
 		}
 		fi, err := d.Info()
 		if err != nil {
 			return nil
 		}
-		if d.IsDir() {
-			w.indexDir(p, fi)
-			if !w.addWatch(p) {
-				failed++
-			}
-			return nil
+		if root, ok := w.rootFor(p); ok {
+			add(store.Item{
+				Path: p, Parent: filepath.Dir(p), Name: fi.Name(), RootName: root.Name,
+				IsDir: false, Class: class, Mime: mime, Size: fi.Size(),
+				MTime: fi.ModTime().Unix(), DateAdded: now, SeenGen: now,
+			})
 		}
-		w.indexFileInfo(p, fi)
 		return nil
 	})
+	flush()
 	w.reportWatchFailures(failed)
 }
 
 // addWatchesRecursive adds inotify watches for dir and all subdirectories,
 // returning how many succeeded and how many failed. It does not index (the
 // initial full scan already did). Used once at startup.
-func (w *Watcher) addWatchesRecursive(dir string) (added, failed int) {
+func (w *Watcher) addWatchesRecursive(ctx context.Context, dir string) (added, failed int) {
 	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil {
 			return nil
 		}

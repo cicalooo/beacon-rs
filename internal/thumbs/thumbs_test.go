@@ -52,6 +52,25 @@ func TestFindPosterNone(t *testing.T) {
 	}
 }
 
+func TestFindPosterDoesNotSelfMatch(t *testing.T) {
+	dir := t.TempDir()
+	photo := filepath.Join(dir, "poster.jpg")
+	touch(t, photo)
+	if got, ok := FindPoster(photo); ok {
+		t.Errorf("FindPoster(%q) = %q, want no self-match", photo, got)
+	}
+	named := filepath.Join(dir, "Photo.jpg")
+	touch(t, named)
+	// Photo.jpg must not match Photo.jpg itself (it may still fall back to poster.jpg
+	// if present, so test in an isolated directory for exact self-match).
+	iso := t.TempDir()
+	only := filepath.Join(iso, "Photo.jpg")
+	touch(t, only)
+	if got, ok := FindPoster(only); ok {
+		t.Errorf("FindPoster(%q) = %q, want no self-match", only, got)
+	}
+}
+
 func TestFrameUnavailableWithoutFFmpeg(t *testing.T) {
 	tn := New("", t.TempDir(), 2, 320, discardLog())
 	if tn.Available() {
@@ -178,6 +197,108 @@ func TestSweepRemovesOldAndOversizeEntries(t *testing.T) {
 	}
 	if fileExists(fresh) {
 		t.Error("entry over the size cap should have been swept")
+	}
+}
+
+func TestGenerateCtxWaiterSurvivesInitiatorCancel(t *testing.T) {
+	tn := New("/fake/ffmpeg", t.TempDir(), 2, 320, discardLog())
+	out := tn.cachePath("/m/shared.mp4", 100)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	run := func(ctx context.Context, dst string) error {
+		close(started)
+		select {
+		case <-release:
+			return os.WriteFile(dst, []byte("ok"), 0o644)
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	errCh1 := make(chan error, 1)
+	go func() {
+		_, err := tn.generateCtx(ctx1, out, run)
+		errCh1 <- err
+	}()
+
+	<-started
+
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	resCh2 := make(chan string, 1)
+	errCh2 := make(chan error, 1)
+	go func() {
+		p, err := tn.generateCtx(ctx2, out, run)
+		resCh2 <- p
+		errCh2 <- err
+	}()
+
+	// Give waiter 2 a moment to register on inflight.
+	time.Sleep(30 * time.Millisecond)
+	cancel1()
+	if err := <-errCh1; !errors.Is(err, context.Canceled) {
+		t.Fatalf("caller 1 err = %v, want context.Canceled", err)
+	}
+
+	close(release)
+	if err := <-errCh2; err != nil {
+		t.Fatalf("caller 2 failed after caller 1 cancelled: %v", err)
+	}
+	if got := <-resCh2; got != out {
+		t.Errorf("caller 2 got %q, want %q", got, out)
+	}
+}
+
+func TestGenerateCtxCancelsWhenAllWaitersCancel(t *testing.T) {
+	tn := New("/fake/ffmpeg", t.TempDir(), 2, 320, discardLog())
+	out := tn.cachePath("/m/abandoned.mp4", 100)
+
+	started := make(chan struct{})
+	jobCancelled := make(chan struct{})
+	run := func(ctx context.Context, dst string) error {
+		close(started)
+		<-ctx.Done()
+		close(jobCancelled)
+		return ctx.Err()
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := tn.generateCtx(ctx, out, run)
+		errCh <- err
+	}()
+	<-started
+	cancel()
+
+	select {
+	case <-jobCancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("shared job did not cancel after the only waiter cancelled")
+	}
+	if err := <-errCh; !errors.Is(err, context.Canceled) {
+		t.Errorf("err = %v, want context.Canceled", err)
+	}
+}
+
+func TestSweepPrunesExpiredFailedEntries(t *testing.T) {
+	tn := New("", t.TempDir(), 1, 320, discardLog())
+	tn.mu.Lock()
+	tn.failed["expired.jpg"] = time.Now().Add(-failTTL - time.Minute)
+	tn.failed["fresh.jpg"] = time.Now()
+	tn.mu.Unlock()
+
+	tn.Sweep(0, 0)
+
+	tn.mu.Lock()
+	defer tn.mu.Unlock()
+	if _, ok := tn.failed["expired.jpg"]; ok {
+		t.Error("expired failed entry was not pruned by Sweep")
+	}
+	if _, ok := tn.failed["fresh.jpg"]; !ok {
+		t.Error("fresh failed entry was prematurely pruned by Sweep")
 	}
 }
 

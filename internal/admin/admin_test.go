@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"beacon/internal/store"
 )
 
 type fakeCtrl struct {
@@ -15,6 +17,7 @@ type fakeCtrl struct {
 	rescans int
 	added   []Folder
 	removed []string
+	sync    store.SyncState
 }
 
 func (f *fakeCtrl) Status() Status { return f.status }
@@ -28,6 +31,16 @@ func (f *fakeCtrl) RemoveFolder(path string) error {
 	return nil
 }
 func (f *fakeCtrl) Logs() []string { return []string{"line one", "line two"} }
+func (f *fakeCtrl) SyncChanges(since int64, limit int) (store.SyncState, []store.SyncRecord, bool, error) {
+	return f.sync, []store.SyncRecord{{Kind: "settings", Key: "theme", Value: json.RawMessage(`"A"`), Rev: 7}}, false, nil
+}
+func (f *fakeCtrl) SyncPush(from store.SyncState, recs []store.SyncRecord) (store.SyncState, error) {
+	if from != f.sync {
+		return f.sync, store.ErrSyncConflict
+	}
+	f.sync.Rev += int64(len(recs))
+	return f.sync, nil
+}
 
 func newTestServer(c Controller) *httptest.Server {
 	return httptest.NewServer(New(c, slog.New(slog.NewTextHandler(io.Discard, nil))))
@@ -116,6 +129,10 @@ func TestCrossOriginWritesAreRefused(t *testing.T) {
 			referer: "http://evil.example/page", wantStatus: http.StatusForbidden,
 		},
 		{
+			name: "opaque null origin", method: "POST", url: "/admin/api/rescan",
+			origin: "null", wantStatus: http.StatusForbidden,
+		},
+		{
 			// Same-origin but not JSON: still not something the dashboard sends.
 			name: "same-origin text/plain body", method: "POST",
 			url: "/admin/api/folders", ctype: "text/plain", body: `{"path":"/"}`,
@@ -196,7 +213,18 @@ func TestSameOriginWritesStillWork(t *testing.T) {
 	if got := post("/admin/api/folders", "application/json", `{"name":"M","path":"/m"}`); got != http.StatusOK {
 		t.Errorf("same-origin add folder = %d, want 200", got)
 	}
-	if c.rescans != 1 || len(c.added) != 1 {
+	// Case-insensitive host match in Origin must be accepted.
+	req, _ := http.NewRequest("POST", srv.URL+"/admin/api/rescan", nil)
+	req.Header.Set("Origin", "http://"+strings.ToUpper(host))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("uppercase-host same-origin rescan = %d, want 200", resp.StatusCode)
+	}
+	if c.rescans != 2 || len(c.added) != 1 {
 		t.Errorf("dashboard requests did not reach the controller: rescans=%d added=%+v", c.rescans, c.added)
 	}
 }
@@ -221,5 +249,54 @@ func decode(t *testing.T, url string, v any) {
 	defer resp.Body.Close()
 	if err := json.NewDecoder(resp.Body).Decode(v); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSyncAPI(t *testing.T) {
+	c := &fakeCtrl{sync: store.SyncState{Epoch: "E", Rev: 7}}
+	srv := newTestServer(c)
+	defer srv.Close()
+
+	var pull struct {
+		Epoch   string             `json:"epoch"`
+		Rev     int64              `json:"rev"`
+		More    bool               `json:"more"`
+		Records []store.SyncRecord `json:"records"`
+	}
+	decode(t, srv.URL+"/admin/api/sync?since=0", &pull)
+	if pull.Epoch != "E" || pull.Rev != 7 || len(pull.Records) != 1 || string(pull.Records[0].Value) != `"A"` {
+		t.Errorf("pull = %+v", pull)
+	}
+
+	post := func(contentType, origin, body string) int {
+		req, _ := http.NewRequest("POST", srv.URL+"/admin/api/sync", strings.NewReader(body))
+		req.Header.Set("Content-Type", contentType)
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	const good = `{"epoch":"E","rev":7,"records":[{"kind":"settings","key":"theme","value":null}]}`
+	cases := []struct {
+		name, contentType, origin, body string
+		want                            int
+	}{
+		{"deletion accepted", "application/json", "", good, 200},
+		{"stale revision", "application/json", "", good, 409},
+		{"missing value", "application/json", "", `{"epoch":"E","rev":8,"records":[{"kind":"a","key":"b"}]}`, 400},
+		{"empty key", "application/json", "", `{"epoch":"E","rev":8,"records":[{"kind":"a","key":"","value":1}]}`, 400},
+		{"not JSON", "application/json", "", `nope`, 400},
+		{"web page on another site", "application/json", "http://evil.example", good, 403},
+		{"plain form", "text/plain", "", good, 415},
+	}
+	for _, tc := range cases {
+		if got := post(tc.contentType, tc.origin, tc.body); got != tc.want {
+			t.Errorf("%s: status %d, want %d", tc.name, got, tc.want)
+		}
 	}
 }

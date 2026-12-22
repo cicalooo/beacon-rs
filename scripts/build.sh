@@ -71,7 +71,7 @@ go run ./cmd/mkicon "$stage/CONTROL/icon.png" 256
 # ASUSTOR packages use the .apk extension even though the format is APKG 2.0.
 apkg="$dist/Beacon_${version}_${arch}.apk"
 echo "==> Assembling $apkg"
-go run ./cmd/mkapkg -root "$stage" -out "$apkg" -version "$version"
+go run ./cmd/mkapkg -root "$stage" -out "$apkg" -version "$version" -arch "$arch"
 
 size=$(wc -c < "$apkg")
 echo "==> Done: $apkg ($((size / 1024)) KiB)"

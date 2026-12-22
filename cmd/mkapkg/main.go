@@ -30,12 +30,13 @@ func main() {
 	root := flag.String("root", "", "staged project dir (contains CONTROL/ and payload)")
 	out := flag.String("out", "", "output .apkg path")
 	version := flag.String("version", "0.0.0", "package version (replaces APKG_VERSION in config.json)")
+	arch := flag.String("arch", "arm64", "package architecture (replaces default arm64 in config.json)")
 	flag.Parse()
 	if *root == "" || *out == "" {
-		fmt.Fprintln(os.Stderr, "usage: mkapkg -root <dir> -out <file.apkg> -version <x.y.z>")
+		fmt.Fprintln(os.Stderr, "usage: mkapkg -root <dir> -out <file.apkg> -version <x.y.z> [-arch arm64]")
 		os.Exit(1)
 	}
-	if err := build(*root, *out, *version); err != nil {
+	if err := build(*root, *out, *version, *arch); err != nil {
 		fmt.Fprintln(os.Stderr, "mkapkg:", err)
 		os.Exit(1)
 	}
@@ -48,8 +49,8 @@ type entry struct {
 	data []byte
 }
 
-func build(root, out, version string) error {
-	control, data, err := collect(root, version)
+func build(root, out, version, arch string) error {
+	control, data, err := collect(root, version, arch)
 	if err != nil {
 		return err
 	}
@@ -101,8 +102,8 @@ func build(root, out, version string) error {
 }
 
 // collect walks root, splitting files into CONTROL (metadata/scripts) and data
-// (payload). The version token in config.json is substituted here.
-func collect(root, version string) (control, data []entry, err error) {
+// (payload). The version token and architecture in config.json are substituted here.
+func collect(root, version, arch string) (control, data []entry, err error) {
 	root = filepath.Clean(root)
 	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -135,6 +136,9 @@ func collect(root, version string) (control, data []entry, err error) {
 			name := strings.TrimPrefix(rel, "CONTROL/")
 			if name == "config.json" {
 				body = bytes.ReplaceAll(body, []byte("APKG_VERSION"), []byte(version))
+				if arch != "" {
+					body = bytes.ReplaceAll(body, []byte(`"architecture": "arm64"`), []byte(`"architecture": "`+arch+`"`))
+				}
 			}
 			control = append(control, entry{name: name, mode: mode, data: body})
 		} else {

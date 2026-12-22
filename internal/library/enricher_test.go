@@ -2,6 +2,9 @@ package library
 
 import (
 	"context"
+	"image"
+	"image/color"
+	"image/png"
 	"os"
 	"path/filepath"
 	"testing"
@@ -128,6 +131,68 @@ func TestProbeFailureIsRetriedNotCached(t *testing.T) {
 	need, _ := st.ItemsNeedingMetadata(10)
 	if len(need) != 1 {
 		t.Fatalf("item not re-queued after ffprobe became available: %d", len(need))
+	}
+}
+
+func TestEnricherImagesInProcessAndAudioSkipsSubtitles(t *testing.T) {
+	dir := t.TempDir()
+	media := filepath.Join(dir, "media")
+	if err := os.MkdirAll(media, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	photoPath := filepath.Join(media, "Photo.png")
+	f, err := os.Create(photoPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	img := image.NewRGBA(image.Rect(0, 0, 120, 80))
+	img.Set(0, 0, color.RGBA{R: 255, A: 255})
+	if err := png.Encode(f, img); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+
+	write(t, filepath.Join(media, "Track.mp3"))
+	write(t, filepath.Join(media, "Track.srt")) // should not attach to audio
+
+	st, err := store.Open(filepath.Join(dir, "beacon.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+
+	ix := NewIndexer(st, []Root{{Name: "Media", Path: media}}, discardLog())
+	if err := ix.FullScan(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	enr := NewEnricher(st, &meta.Prober{}, 2, discardLog(), nil)
+	if done, _ := enr.ProcessBatch(context.Background()); done != 2 {
+		t.Fatalf("expected 2 items enriched, got %d", done)
+	}
+
+	photo, err := st.Get(photoPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if photo.Resolution != "120x80" {
+		t.Errorf("photo resolution = %q, want 120x80", photo.Resolution)
+	}
+	if photo.Probed != store.ProbeDone {
+		t.Errorf("photo probed = %v, want ProbeDone", photo.Probed)
+	}
+	if photo.SubPath != "" || photo.ArtPath != "" {
+		t.Errorf("photo should have no sidecars, got sub=%q art=%q", photo.SubPath, photo.ArtPath)
+	}
+
+	track, err := st.Get(filepath.Join(media, "Track.mp3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if track.SubPath != "" {
+		t.Errorf("audio track picked up subtitle %q", track.SubPath)
 	}
 }
 

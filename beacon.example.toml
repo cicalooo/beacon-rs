@@ -20,15 +20,12 @@ data_dir = "./data"        # SQLite DB, thumbnails and other state
 # Beacon app directory.
 allowed_parents = ["/volume1", "/volume2"]
 
-# Add one block per media source. Repeat [[library.folders]] as needed.
-# Names must be unique — stale-entry pruning is keyed on them.
-[[library.folders]]
-name = "Movies"
-path = "/volume1/kodi/movies"
-
+# No folders are watched until you add some, in the web dashboard or here with one
+# block per folder. Names must be unique — stale-entry pruning is keyed on them.
+#
 # [[library.folders]]
-# name = "Music"
-# path = "/volume1/Music"
+# name = "Movies"
+# path = "/volume1/Media/Movies"
 
 [index]
 workers = 2                    # concurrent probe/thumbnail jobs (keep low on 1GB RAM)

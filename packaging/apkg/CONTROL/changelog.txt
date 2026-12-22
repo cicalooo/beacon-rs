@@ -1,3 +1,16 @@
+0.9.1
+- Updating keeps your folders, server ID, library and Harbor sync data. Earlier versions lost them.
+- A new install starts with no folders. Add them in the web dashboard.
+
+0.9.0
+- Harbor sync: TVs running Harbor can share settings, watch history, playlists and library folders through Beacon.
+
+0.8.2
+- Fix UTF-8 subtree pruning, atomic config saves, batch-write prune guard, and nested-folder dashboard validation.
+- Fix watcher shutdown timer race, hidden-file filtering, batched folder drops, and real-time subtitle/poster sidecar updates.
+- Fix shared thumbnail cancellation, self-matching posters, SSDP multi-homing/byebye races, circular log ring, and admin CSRF/UI edge cases.
+- Tune for 1 GB RAM NAS: 128 MiB Go memory limit, 8 MiB SQLite WAL cap, dropped redundant parent index, -threads 1 ffmpeg, in-process image sizing, and periodic thumbnail cache sweep.
+
 0.7.0
 - First App Central package for ASUSTOR ADM (arm64).
 - Self-updating DLNA media server: real-time watcher + periodic reconcile.

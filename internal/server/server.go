@@ -222,7 +222,9 @@ func rootHandler(upnpH, adminH http.Handler) http.Handler {
 // Run starts everything and blocks until ctx is cancelled.
 func (s *Server) Run(ctx context.Context) error {
 	defer s.store.Close()
+	s.mu.Lock()
 	s.rootCtx = ctx
+	s.mu.Unlock()
 
 	s.log.Info("media server listening",
 		"http", s.addr,
@@ -242,8 +244,12 @@ func (s *Server) Run(ctx context.Context) error {
 			s.sweepThumbs()
 		}
 	})
-	s.goTracked(func() { s.runPeriodicScan(ctx, s.cfg.Index.ReconcileInterval.D(), "reconcile (tier 2)") })
-	s.goTracked(func() { s.runPeriodicScan(ctx, s.cfg.Index.IntegrityInterval.D(), "integrity (tier 3)") })
+	s.goTracked(func() { s.runPeriodicScan(ctx, s.cfg.Index.ReconcileInterval.D(), "reconcile (tier 2)", nil) })
+	if integrity := s.cfg.Index.IntegrityInterval.D(); integrity > 0 {
+		s.goTracked(func() { s.runPeriodicScan(ctx, integrity, "integrity (tier 3)", s.sweepThumbs) })
+	} else {
+		s.goTracked(func() { s.runPeriodicThumbSweep(ctx, 24*time.Hour) })
+	}
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -322,7 +328,7 @@ func (s *Server) runScan(ctx context.Context) {
 	s.cd.BumpUpdateID()
 }
 
-func (s *Server) runPeriodicScan(ctx context.Context, interval time.Duration, label string) {
+func (s *Server) runPeriodicScan(ctx context.Context, interval time.Duration, label string, after func()) {
 	if interval <= 0 {
 		return
 	}
@@ -335,6 +341,25 @@ func (s *Server) runPeriodicScan(ctx context.Context, interval time.Duration, la
 		case <-t.C:
 			s.log.Info("periodic scan", "tier", label)
 			s.runScan(ctx)
+			if after != nil && ctx.Err() == nil {
+				after()
+			}
+		}
+	}
+}
+
+func (s *Server) runPeriodicThumbSweep(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		return
+	}
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			s.sweepThumbs()
 		}
 	}
 }

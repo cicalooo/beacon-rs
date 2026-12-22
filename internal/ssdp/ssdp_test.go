@@ -180,3 +180,26 @@ func TestRespondMessageShape(t *testing.T) {
 		t.Error("response must end with a blank line")
 	}
 }
+
+func TestLocationForRespectsInterfaceFilter(t *testing.T) {
+	s, err := New(Config{
+		UDN:          "uuid:test-1234",
+		DeviceType:   "urn:schemas-upnp-org:device:MediaServer:1",
+		LocationPath: "/rootDesc.xml",
+		HTTPPort:     8322,
+		Interface:    "10.99.88.77",
+		Logger:       discardLog(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ifaces, err := net.Interfaces()
+	if err != nil || len(ifaces) == 0 {
+		t.Skip("no interfaces available")
+	}
+	got := s.locationFor(ifaces[0].Index)
+	want := "http://10.99.88.77:8322/rootDesc.xml"
+	if got != want {
+		t.Errorf("locationFor(%d) = %q, want %q", ifaces[0].Index, got, want)
+	}
+}

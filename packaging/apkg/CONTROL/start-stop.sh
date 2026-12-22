@@ -20,6 +20,11 @@ running_pids() {
 }
 
 start() {
+    pids="$(running_pids)"
+    if [ -n "$pids" ]; then
+        echo "beacon already running (pid $pids)"
+        return 0
+    fi
     [ -f "$CFG" ] || cp "$PKG_PATH/beacon.example.toml" "$CFG"
     chmod +x "$BIN" 2>/dev/null
     # Ensure ffprobe/ffmpeg (in ADM's builtin/local bin dirs) are discoverable,
@@ -39,6 +44,17 @@ stop() {
     if [ -n "$pids" ]; then
         # shellcheck disable=SC2086
         kill $pids 2>/dev/null
+        i=0
+        while [ "$i" -lt 10 ]; do
+            pids="$(running_pids)"
+            [ -z "$pids" ] && break
+            sleep 1
+            i=$((i + 1))
+        done
+        if [ -n "$pids" ]; then
+            # shellcheck disable=SC2086
+            kill -9 $pids 2>/dev/null
+        fi
     fi
 }
 

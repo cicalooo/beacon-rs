@@ -43,9 +43,11 @@ type Thumbnailer struct {
 
 // genResult is a single in-flight generation that concurrent callers wait on.
 type genResult struct {
-	done chan struct{}
-	path string
-	err  error
+	done    chan struct{}
+	path    string
+	err     error
+	waiters int
+	cancel  context.CancelFunc
 }
 
 // New creates a Thumbnailer. ffmpegPath may be "" (then Available() is false and
@@ -86,12 +88,12 @@ func (t *Thumbnailer) Frame(ctx context.Context, mediaPath string, mtime int64, 
 	if seekSecs <= 0 {
 		seekSecs = 5
 	}
-	return t.generate(ctx, t.cachePath(mediaPath, mtime), func(out string) error {
-		err := t.runFrame(ctx, mediaPath, seekSecs, out)
-		if err != nil {
+	return t.generateCtx(ctx, t.cachePath(mediaPath, mtime), func(jobCtx context.Context, out string) error {
+		err := t.runFrame(jobCtx, mediaPath, seekSecs, out)
+		if err != nil && jobCtx.Err() == nil {
 			// Retry from the very start — seeking past a short clip's end yields
 			// no frame.
-			if err2 := t.runFrame(ctx, mediaPath, 0, out); err2 == nil {
+			if err2 := t.runFrame(jobCtx, mediaPath, 0, out); err2 == nil {
 				return nil
 			}
 		}
@@ -101,14 +103,20 @@ func (t *Thumbnailer) Frame(ctx context.Context, mediaPath string, mtime int64, 
 
 // generate returns the cached file at out, producing it via run exactly once even
 // when many requests arrive together.
-//
-// The previous check-semaphore-check pattern only coalesced when workers == 1:
-// with the default 2, two requests could both miss the cache, both acquire a
-// slot, and both run `ffmpeg -y` against the same output path, interleaving
-// writes into a corrupt JPEG that was then cached forever.
 func (t *Thumbnailer) generate(ctx context.Context, out string, run func(out string) error) (string, error) {
+	return t.generateCtx(ctx, out, func(_ context.Context, dst string) error {
+		return run(dst)
+	})
+}
+
+// generateCtx returns the cached file at out, coalescing concurrent callers on a
+// shared job context that is cancelled only once all waiters have gone away.
+func (t *Thumbnailer) generateCtx(ctx context.Context, out string, run func(ctx context.Context, out string) error) (string, error) {
 	if fileExists(out) {
 		return out, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 
 	t.mu.Lock()
@@ -119,36 +127,54 @@ func (t *Thumbnailer) generate(ctx context.Context, out string, run func(out str
 		}
 		delete(t.failed, out)
 	}
-	if r, ok := t.inflight[out]; ok {
-		t.mu.Unlock() // someone else is already producing it; wait for their result
-		select {
-		case <-r.done:
-			return r.path, r.err
-		case <-ctx.Done():
-			return "", ctx.Err()
+	r, ok := t.inflight[out]
+	if ok {
+		r.waiters++
+		t.mu.Unlock()
+	} else {
+		jobCtx, jobCancel := context.WithCancel(context.Background())
+		r = &genResult{
+			done:    make(chan struct{}),
+			waiters: 1,
+			cancel:  jobCancel,
 		}
-	}
-	r := &genResult{done: make(chan struct{})}
-	t.inflight[out] = r
-	t.mu.Unlock()
+		t.inflight[out] = r
+		t.mu.Unlock()
 
-	r.path, r.err = t.produce(ctx, out, run)
-	close(r.done)
+		go func() {
+			defer jobCancel()
+			p, err := t.produceCtx(jobCtx, out, run)
+			r.path, r.err = p, err
+			close(r.done)
 
-	t.mu.Lock()
-	delete(t.inflight, out)
-	// Only remember genuine failures; a cancelled request says nothing about
-	// whether the thumbnail is producible.
-	if r.err != nil && ctx.Err() == nil {
-		t.failed[out] = time.Now()
+			t.mu.Lock()
+			delete(t.inflight, out)
+			// Only remember genuine failures; a cancelled job says nothing about
+			// whether the thumbnail is producible.
+			if err != nil && jobCtx.Err() == nil {
+				t.failed[out] = time.Now()
+			}
+			t.mu.Unlock()
+		}()
 	}
-	t.mu.Unlock()
-	return r.path, r.err
+
+	select {
+	case <-r.done:
+		return r.path, r.err
+	case <-ctx.Done():
+		t.mu.Lock()
+		r.waiters--
+		if r.waiters == 0 && r.cancel != nil {
+			r.cancel()
+		}
+		t.mu.Unlock()
+		return "", ctx.Err()
+	}
 }
 
-// produce acquires a worker slot and runs the generator, then re-checks the cache
-// in case another process produced the file while we queued.
-func (t *Thumbnailer) produce(ctx context.Context, out string, run func(out string) error) (string, error) {
+// produceCtx acquires a worker slot and runs the generator, then re-checks the
+// cache in case another process produced the file while we queued.
+func (t *Thumbnailer) produceCtx(ctx context.Context, out string, run func(ctx context.Context, out string) error) (string, error) {
 	select {
 	case t.sem <- struct{}{}:
 		defer func() { <-t.sem }()
@@ -158,7 +184,7 @@ func (t *Thumbnailer) produce(ctx context.Context, out string, run func(out stri
 	if fileExists(out) {
 		return out, nil
 	}
-	if err := run(out); err != nil {
+	if err := run(ctx, out); err != nil {
 		// Belt and braces: generators write via runToTemp, but if one ever leaves
 		// debris at the cache path a later fileExists() would serve it forever.
 		os.Remove(out)
@@ -170,11 +196,12 @@ func (t *Thumbnailer) produce(ctx context.Context, out string, run func(out stri
 func (t *Thumbnailer) runFrame(ctx context.Context, src string, seekSecs int, out string) error {
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	// -ss before -i = fast (keyframe) seek. scale width, keep aspect (-2 keeps
-	// height even). -frames:v 1 grabs one frame.
+	// -ss before -i = fast (keyframe) seek. -threads 1 bounds decoder memory on
+	// 1 GB RAM hardware. scale width, keep aspect (-2 keeps height even).
 	return t.runToTemp(ctx, out, func(tmp string) *exec.Cmd {
 		return exec.CommandContext(ctx, t.ffmpeg,
 			"-nostdin", "-y",
+			"-threads", "1",
 			"-ss", strconv.Itoa(seekSecs),
 			"-i", src,
 			"-frames:v", "1",
@@ -214,12 +241,12 @@ func (t *Thumbnailer) Cover(ctx context.Context, mediaPath string, mtime int64) 
 	if t.ffmpeg == "" {
 		return "", ErrUnavailable
 	}
-	return t.generate(ctx, t.cachePath(mediaPath, mtime), func(out string) error {
-		cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	return t.generateCtx(ctx, t.cachePath(mediaPath, mtime), func(jobCtx context.Context, out string) error {
+		cctx, cancel := context.WithTimeout(jobCtx, 30*time.Second)
 		defer cancel()
 		if err := t.runToTemp(cctx, out, func(tmp string) *exec.Cmd {
 			return exec.CommandContext(cctx, t.ffmpeg,
-				"-nostdin", "-y", "-i", mediaPath,
+				"-nostdin", "-y", "-threads", "1", "-i", mediaPath,
 				"-an", "-vframes", "1",
 				"-vf", fmt.Sprintf("scale=%d:-2", t.width),
 				tmp,
@@ -232,10 +259,17 @@ func (t *Thumbnailer) Cover(ctx context.Context, mediaPath string, mtime int64) 
 }
 
 // Sweep deletes cached thumbnails not read for maxAge, then, if the cache is
-// still over maxBytes, the oldest entries until it fits. Cache keys include the
-// source mtime, so every edit orphans the previous file; nothing else ever
-// removes them and the cache lives on the NAS's small system partition.
+// still over maxBytes, the oldest entries until it fits. It also prunes expired
+// negative-cache entries so long-running processes do not leak memory.
 func (t *Thumbnailer) Sweep(maxAge time.Duration, maxBytes int64) (removed int, freed int64) {
+	t.mu.Lock()
+	for k, at := range t.failed {
+		if time.Since(at) >= failTTL {
+			delete(t.failed, k)
+		}
+	}
+	t.mu.Unlock()
+
 	entries, err := os.ReadDir(t.cacheDir)
 	if err != nil {
 		return 0, 0
@@ -292,6 +326,17 @@ func (t *Thumbnailer) Sweep(maxAge time.Duration, maxBytes int64) (removed int, 
 // frame (checked case-insensitively).
 var posterNames = []string{"poster.jpg", "poster.png", "folder.jpg", "folder.png", "cover.jpg", "cover.png"}
 
+// IsPosterCandidate reports whether path has an image extension that may serve
+// as a sidecar or directory poster.
+func IsPosterCandidate(path string) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".jpg", ".jpeg", ".png":
+		return true
+	default:
+		return false
+	}
+}
+
 // FindPoster looks for artwork alongside a media file: first a same-basename
 // image ("Movie.jpg"), then a well-known directory poster ("poster.jpg" etc.).
 // Returns the image path and true if found.
@@ -299,7 +344,7 @@ func FindPoster(mediaPath string) (string, bool) {
 	dir := filepath.Dir(mediaPath)
 	base := strings.TrimSuffix(filepath.Base(mediaPath), filepath.Ext(mediaPath))
 	for _, ext := range []string{".jpg", ".jpeg", ".png"} {
-		if c := filepath.Join(dir, base+ext); fileExists(c) {
+		if c := filepath.Join(dir, base+ext); c != mediaPath && fileExists(c) {
 			return c, true
 		}
 	}
@@ -311,10 +356,14 @@ func FindPoster(mediaPath string) (string, bool) {
 		if e.IsDir() {
 			continue
 		}
+		cand := filepath.Join(dir, e.Name())
+		if cand == mediaPath {
+			continue
+		}
 		low := strings.ToLower(e.Name())
 		for _, want := range posterNames {
 			if low == want {
-				return filepath.Join(dir, e.Name()), true
+				return cand, true
 			}
 		}
 	}

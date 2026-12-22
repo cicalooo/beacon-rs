@@ -86,6 +86,7 @@ type Server struct {
 	joined   map[int]bool // interface index -> group joined
 	addrSeen string       // fingerprint of the current interface addresses
 
+	sendMu  sync.Mutex    // serializes SetMulticastInterface + WriteTo bursts
 	pending chan struct{} // bounds in-flight delayed replies
 }
 
@@ -172,11 +173,13 @@ func (s *Server) Run(ctx context.Context) error {
 
 	n := s.refreshMemberships(conn)
 	if n == 0 {
-		return fmt.Errorf("ssdp: could not join %s on any interface", multicastAddr)
+		s.log.Warn("ssdp: no multicast interface up yet; waiting for network")
+	} else {
+		s.log.Info("ssdp listening", "group", multicastAddr, "interfaces", n, "boot_id", s.bootID.Load())
 	}
-	s.log.Info("ssdp listening", "group", multicastAddr, "interfaces", n, "boot_id", s.bootID.Load())
 
 	var wg sync.WaitGroup
+	var replyWg sync.WaitGroup
 	wg.Add(2)
 	go func() { defer wg.Done(); s.announceLoop(ctx, conn) }()
 	go func() { defer wg.Done(); s.watchAddresses(ctx, conn) }()
@@ -191,17 +194,19 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 	}()
 
-	err = s.readLoop(ctx, conn)
+	err = s.readLoop(ctx, conn, &replyWg)
 	close(stopped)
 	wg.Wait()
+	replyWg.Wait()
 
-	// Always say goodbye: without it clients keep a dead entry for up to max-age.
-	s.byebye()
+	// Always say goodbye before closing conn: without it clients keep a dead
+	// entry for up to max-age.
+	s.byebye(conn)
 	return err
 }
 
 // readLoop answers searches until the context is cancelled.
-func (s *Server) readLoop(ctx context.Context, conn *ipv4.PacketConn) error {
+func (s *Server) readLoop(ctx context.Context, conn *ipv4.PacketConn, replyWg *sync.WaitGroup) error {
 	buf := make([]byte, 2048)
 	for {
 		n, cm, src, err := conn.ReadFrom(buf)
@@ -227,13 +232,13 @@ func (s *Server) readLoop(ctx context.Context, conn *ipv4.PacketConn) error {
 		if cm != nil {
 			ifIndex = cm.IfIndex
 		}
-		s.handlePacket(ctx, conn, string(buf[:n]), udpSrc, ifIndex)
+		s.handlePacket(ctx, conn, replyWg, string(buf[:n]), udpSrc, ifIndex)
 	}
 }
 
 // handlePacket parses a datagram and, if it is a matching M-SEARCH, schedules a
 // reply.
-func (s *Server) handlePacket(ctx context.Context, conn *ipv4.PacketConn, req string, src *net.UDPAddr, ifIndex int) {
+func (s *Server) handlePacket(ctx context.Context, conn *ipv4.PacketConn, replyWg *sync.WaitGroup, req string, src *net.UDPAddr, ifIndex int) {
 	if !strings.HasPrefix(req, "M-SEARCH") {
 		return
 	}
@@ -271,7 +276,9 @@ func (s *Server) handlePacket(ctx context.Context, conn *ipv4.PacketConn, req st
 	default:
 		return // too many searches in flight; dropping one is what MX protects
 	}
+	replyWg.Add(1)
 	go func() {
+		defer replyWg.Done()
 		defer func() { <-s.pending }()
 		if delay > 0 {
 			select {
@@ -300,7 +307,16 @@ func jitter(mx string) time.Duration {
 
 // locationFor builds the device description URL using the address of the
 // interface a request arrived on, falling back to the primary address.
+// When an explicit interface filter is configured, only that interface/IP is
+// advertised.
 func (s *Server) locationFor(ifIndex int) string {
+	if s.ifaceFilter != "" {
+		ip, err := netutil.PrimaryIPv4(s.ifaceFilter)
+		if err != nil {
+			return ""
+		}
+		return s.urlFor(ip)
+	}
 	if ifIndex > 0 {
 		if ni, err := net.InterfaceByIndex(ifIndex); err == nil {
 			if ip := netutil.InterfaceIPv4(ni); ip != nil {
@@ -308,7 +324,7 @@ func (s *Server) locationFor(ifIndex int) string {
 			}
 		}
 	}
-	ip, err := netutil.PrimaryIPv4(s.ifaceFilter)
+	ip, err := netutil.PrimaryIPv4("")
 	if err != nil {
 		return ""
 	}
@@ -351,7 +367,7 @@ func (s *Server) searchResponse(st string, t target, location string) string {
 
 // announceLoop sends the initial alive burst then re-announces periodically.
 func (s *Server) announceLoop(ctx context.Context, conn *ipv4.PacketConn) {
-	s.announce(conn)
+	s.announce(ctx, conn)
 	ticker := time.NewTicker((maxAge / 3) * time.Second)
 	defer ticker.Stop()
 	for {
@@ -359,14 +375,14 @@ func (s *Server) announceLoop(ctx context.Context, conn *ipv4.PacketConn) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			s.announce(conn)
+			s.announce(ctx, conn)
 		}
 	}
 }
 
 // announce multicasts ssdp:alive NOTIFY for every target, on every interface,
 // with that interface's own address in LOCATION.
-func (s *Server) announce(conn *ipv4.PacketConn) {
+func (s *Server) announce(ctx context.Context, conn *ipv4.PacketConn) {
 	ifaces, err := netutil.MulticastInterfaces(s.ifaceFilter)
 	if err != nil {
 		s.log.Debug("ssdp announce: no interfaces", "err", err)
@@ -374,18 +390,22 @@ func (s *Server) announce(conn *ipv4.PacketConn) {
 	}
 	boot := strconv.FormatInt(s.bootID.Load(), 10)
 
-	for i := range ifaces {
-		ni := ifaces[i]
-		ip := netutil.InterfaceIPv4(&ni)
-		if ip == nil {
-			continue
+	for burst := range aliveBurst {
+		if ctx.Err() != nil {
+			return
 		}
-		if err := conn.SetMulticastInterface(&ni); err != nil {
-			s.log.Debug("ssdp: cannot send on interface", "iface", ni.Name, "err", err)
-			continue
-		}
-		location := s.urlFor(ip)
-		for range aliveBurst {
+		s.sendMu.Lock()
+		for i := range ifaces {
+			ni := ifaces[i]
+			ip := netutil.InterfaceIPv4(&ni)
+			if ip == nil {
+				continue
+			}
+			if err := conn.SetMulticastInterface(&ni); err != nil {
+				s.log.Debug("ssdp: cannot send on interface", "iface", ni.Name, "err", err)
+				continue
+			}
+			location := s.urlFor(ip)
 			for _, t := range s.targets {
 				msg := "NOTIFY * HTTP/1.1\r\n" +
 					"HOST: " + multicastAddr + "\r\n" +
@@ -399,7 +419,14 @@ func (s *Server) announce(conn *ipv4.PacketConn) {
 					"CONFIGID.UPNP.ORG: 1\r\n\r\n"
 				_, _ = conn.WriteTo([]byte(msg), nil, s.group)
 			}
-			time.Sleep(50 * time.Millisecond) // space the burst out a little
+		}
+		s.sendMu.Unlock()
+		if burst+1 < aliveBurst {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(50 * time.Millisecond): // space the burst out a little
+			}
 		}
 	}
 }
@@ -462,13 +489,13 @@ func (s *Server) watchAddresses(ctx context.Context, conn *ipv4.PacketConn) {
 			continue
 		}
 
-		// A new BOOTID is the signal that makes control points discard the
-		// LOCATION they cached against the old address.
+		// Say goodbye under the old BOOTID before advancing it, then re-join and
+		// re-announce under the new BOOTID so control points discard cached LOCATIONs.
+		s.byebye(conn)
 		boot := s.bootID.Add(1)
 		s.log.Info("network addresses changed — re-announcing", "boot_id", boot)
-		s.byebye()
 		s.refreshMemberships(conn)
-		s.announce(conn)
+		s.announce(ctx, conn)
 	}
 }
 
@@ -491,23 +518,30 @@ func addressFingerprint(filter string) string {
 	return b.String()
 }
 
-// byebye multicasts ssdp:byebye for every target on a short-lived socket.
-func (s *Server) byebye() {
-	conn, err := net.DialUDP("udp4", nil, s.group)
+// byebye multicasts ssdp:byebye for every target on every eligible interface.
+func (s *Server) byebye(conn *ipv4.PacketConn) {
+	ifaces, err := netutil.MulticastInterfaces(s.ifaceFilter)
 	if err != nil {
 		return
 	}
-	defer conn.Close()
 	boot := strconv.FormatInt(s.bootID.Load(), 10)
-	for _, t := range s.targets {
-		msg := "NOTIFY * HTTP/1.1\r\n" +
-			"HOST: " + multicastAddr + "\r\n" +
-			"NT: " + t.nt + "\r\n" +
-			"NTS: ssdp:byebye\r\n" +
-			"USN: " + t.usn + "\r\n" +
-			"BOOTID.UPNP.ORG: " + boot + "\r\n" +
-			"CONFIGID.UPNP.ORG: 1\r\n\r\n"
-		_, _ = conn.Write([]byte(msg))
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	for i := range ifaces {
+		ni := ifaces[i]
+		if err := conn.SetMulticastInterface(&ni); err != nil {
+			continue
+		}
+		for _, t := range s.targets {
+			msg := "NOTIFY * HTTP/1.1\r\n" +
+				"HOST: " + multicastAddr + "\r\n" +
+				"NT: " + t.nt + "\r\n" +
+				"NTS: ssdp:byebye\r\n" +
+				"USN: " + t.usn + "\r\n" +
+				"BOOTID.UPNP.ORG: " + boot + "\r\n" +
+				"CONFIGID.UPNP.ORG: 1\r\n\r\n"
+			_, _ = conn.WriteTo([]byte(msg), nil, s.group)
+		}
 	}
 	s.log.Info("ssdp sent byebye")
 }

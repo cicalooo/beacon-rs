@@ -116,3 +116,50 @@ func TestRunScanIndexesLibrary(t *testing.T) {
 		t.Error("scanning flag left set after the scan finished")
 	}
 }
+
+func TestAddFolderRejectsNestedAndRemoveInvalidatesCount(t *testing.T) {
+	dir := t.TempDir()
+	movies := filepath.Join(dir, "movies")
+	sub := filepath.Join(movies, "action")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "Film.mp4"), []byte("data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgPath := filepath.Join(dir, "beacon.toml")
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Server.HTTPPort = 0
+	cfg.Server.DataDir = filepath.Join(dir, "data")
+	cfg.Library.AllowedParents = []string{dir}
+	cfg.Library.Folders = []config.Folder{{Name: "Movies", Path: movies}}
+	cfg.Index.ReconcileInterval = config.Duration(time.Hour)
+	cfg.Index.IntegrityInterval = config.Duration(0)
+
+	_, ring := logging.Setup("error", "text")
+	srv, err := New(cfg, discardLog(), ring, "test")
+	if err != nil {
+		t.Skipf("cannot build server in this environment: %v", err)
+	}
+	defer srv.store.Close()
+
+	if err := srv.AddFolder("Action", sub); err == nil {
+		t.Fatal("AddFolder accepted a folder nested inside an existing root")
+	}
+
+	srv.runScan(context.Background())
+	if got := srv.Status().LibrarySize; got < 2 {
+		t.Fatalf("LibrarySize = %d, want >= 2", got)
+	}
+
+	if err := srv.RemoveFolder(movies); err != nil {
+		t.Fatalf("RemoveFolder: %v", err)
+	}
+	if got := srv.Status().LibrarySize; got != 0 {
+		t.Errorf("LibrarySize after RemoveFolder = %d, want 0 (cached count was stale)", got)
+	}
+}

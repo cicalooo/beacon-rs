@@ -3,6 +3,7 @@ package library
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -179,8 +180,16 @@ func (b *Backend) Artwork(ctx context.Context, objectID string) (string, string,
 	}
 
 	// 1. A real poster image next to the media wins (no transcoding needed).
-	if poster, ok := thumbs.FindPoster(it.Path); ok {
-		return poster, posterMime(poster), nil
+	// Prefer the already-enriched ArtPath to avoid an os.ReadDir per artwork request.
+	if it.ArtPath != "" {
+		if fi, err := os.Stat(it.ArtPath); err == nil && !fi.IsDir() {
+			return it.ArtPath, posterMime(it.ArtPath), nil
+		}
+	}
+	if it.Probed == store.ProbePending || it.ArtPath != "" {
+		if poster, ok := thumbs.FindPoster(it.Path); ok {
+			return poster, posterMime(poster), nil
+		}
 	}
 
 	// 2. Generate from the media itself.

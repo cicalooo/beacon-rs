@@ -113,6 +113,9 @@ func (ix *Indexer) scanRoot(ctx context.Context, r Root) (int, error) {
 	gen := time.Now().UnixNano()
 	now := time.Now().Unix()
 	count := 0
+	// writeErrors counts failed PutBatch commits; if any batch failed, rows from
+	// that batch still carry the previous generation and pruning would drop them.
+	writeErrors := 0
 	// Rows are committed in batches rather than one autocommit each; a 50k-file
 	// library meant 50k separate transactions on a cold start.
 	batch := make([]store.Item, 0, scanBatchSize)
@@ -121,6 +124,7 @@ func (ix *Indexer) scanRoot(ctx context.Context, r Root) (int, error) {
 			return
 		}
 		if err := ix.store.PutBatch(batch); err != nil {
+			writeErrors++
 			ix.log.Warn("index batch write failed", "root", r.Name, "items", len(batch), "err", err)
 		}
 		batch = batch[:0]
@@ -162,12 +166,11 @@ func (ix *Indexer) scanRoot(ctx context.Context, r Root) (int, error) {
 			return nil
 		}
 
-		info, err := d.Info()
-		if err != nil {
-			return nil
-		}
-
 		if d.IsDir() {
+			info, err := d.Info()
+			if err != nil {
+				return nil
+			}
 			parent := store.RootParent
 			itemName := r.Name
 			if path != r.Path {
@@ -185,6 +188,10 @@ func (ix *Indexer) scanRoot(ctx context.Context, r Root) (int, error) {
 		class, mime, ok := content.Classify(name)
 		if !ok {
 			return nil // not a media file
+		}
+		info, err := d.Info()
+		if err != nil {
+			return nil
 		}
 		add(store.Item{
 			Path: path, Parent: filepath.Dir(path), Name: name, RootName: r.Name,
@@ -213,6 +220,9 @@ func (ix *Indexer) scanRoot(ctx context.Context, r Root) (int, error) {
 	case unreadableDirs > 0:
 		ix.log.Warn("some directories were unreadable — skipping prune to avoid deleting live entries",
 			"root", r.Name, "indexed", count, "unreadable_dirs", unreadableDirs)
+	case writeErrors > 0:
+		ix.log.Warn("index writes failed — skipping prune to avoid deleting live entries",
+			"root", r.Name, "indexed", count, "write_errors", writeErrors)
 	default:
 		deleted, err := ix.store.DeleteStale(r.Name, gen)
 		if err != nil {
