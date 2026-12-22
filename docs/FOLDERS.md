@@ -118,7 +118,7 @@ When installed via App Central (`.apk` / APKG 2.0), Beacon runs from `/usr/local
 | `beaconctl.sh` | Standalone control script (`start\|stop\|restart\|status`) |
 | `data/beacon.db` | SQLite index (`WAL` mode, 8 MiB WAL cap, 2 MiB cache/conn) |
 | `data/thumbs/` | Cached JPEG video/audio thumbnails (swept at 60d / 256 MiB cap) |
-| `beacon.log` | Process stdout/stderr log (truncated on start) |
+| `beacon.log` | Process stdout/stderr log (emptied on start and at 5 MB) |
 | `beacon.pid` | PID file managed by `CONTROL/start-stop.sh` |
 
 A new install watches no folders until you add one. Since 0.9.1, installing a newer package over an existing one keeps `beacon.toml` and `data/beacon.db`. Thumbnails are made again. Removing the app deletes everything.

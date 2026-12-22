@@ -168,8 +168,8 @@ and never sends SMB passwords.
 **The port conflicts.** `http_port = 0` picks any free port.
 
 **Where are the logs?** The ADM package writes `beacon.log` next to the binary in
-`/usr/local/AppCentral/Beacon/`. It is truncated at each start and is not rotated,
-so avoid leaving `log.level = "debug"` on permanently.
+`/usr/local/AppCentral/Beacon/`. It starts empty at each start, and starts over
+when it reaches 5 MB. The dashboard shows the latest lines.
 
 **Durations and resolutions are blank.** `ffprobe` was not found at index time.
 Install it and restart — items whose probe failed are automatically re-queued.

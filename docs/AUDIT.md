@@ -36,7 +36,6 @@ This document summarizes the bugs fixed and low-RAM optimizations applied for 1 
 1. **Direct DIDL-Lite buffer serialization** (`internal/upnp/didl.go`, `internal/upnp/soap.go`): Stream DIDL XML straight into a pooled `bytes.Buffer` instead of `encoding/xml.Marshal` -> `string` -> `writeEscaped` to cut browse GC pressure.
 2. **Capture sidecars during `Indexer.FullScan`** (`internal/library/indexer.go`, `internal/library/enricher.go`): Record `.srt` and poster filenames during the initial directory walk to eliminate redundant `os.ReadDir` calls in `Enricher`.
 3. **Detect embedded audio art in `ffprobe`** (`internal/meta/ffprobe.go`, `internal/library/backend.go`): Persist a `has_cover` flag from `disposition.attached_pic` so `ffmpeg` is only spawned for tracks that actually have embedded art.
-4. **Rotating file logger**: Replace unbounded stdout redirection (`beacon.log`) with a size-capped rotating log writer (e.g., 5 MiB × 2 files).
-5. **Configurable `thumb_dir`, `thumb_cache_max_mb`, and `max_page_size`**: Allow relocating the thumbnail cache off the small ADM root partition onto `/volume1`.
-6. **Subprocess CPU/IO niceness**: Run `ffprobe`/`ffmpeg` at lower priority (`nice`/`ionice`) so background enrichment never stutters active streams on slow drives.
-7. **ContentDirectory `Search` & bounded GENA eventing**: SQLite-backed search and a small capped GENA subscriber table for TVs/Kodi auto-refresh.
+4. **Configurable `thumb_dir`, `thumb_cache_max_mb`, and `max_page_size`**: Allow relocating the thumbnail cache off the small ADM root partition onto `/volume1`.
+5. **Subprocess CPU/IO niceness**: Run `ffprobe`/`ffmpeg` at lower priority (`nice`/`ionice`) so background enrichment never stutters active streams on slow drives.
+6. **ContentDirectory `Search` & bounded GENA eventing**: SQLite-backed search and a small capped GENA subscriber table for TVs/Kodi auto-refresh.

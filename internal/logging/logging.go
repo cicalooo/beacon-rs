@@ -12,12 +12,13 @@ import (
 // returns it along with a Ring that retains recent log lines for the admin UI.
 func Setup(level, format string) (*slog.Logger, *Ring) {
 	opts := &slog.HandlerOptions{Level: parseLevel(level)}
+	out := capped(os.Stderr, maxLogSize)
 
 	var handler slog.Handler
 	if strings.EqualFold(format, "json") {
-		handler = slog.NewJSONHandler(os.Stderr, opts)
+		handler = slog.NewJSONHandler(out, opts)
 	} else {
-		handler = slog.NewTextHandler(os.Stderr, opts)
+		handler = slog.NewTextHandler(out, opts)
 	}
 
 	ring := NewRing(handler, 300)
