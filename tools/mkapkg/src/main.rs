@@ -143,6 +143,7 @@ fn tar_gz(entries: &[Entry]) -> Result<Vec<u8>, String> {
 
     for e in entries {
         let mut hdr = Header::new_gnu();
+        hdr.set_entry_type(tar::EntryType::Regular);
         hdr.set_mode(e.mode);
         hdr.set_size(e.data.len() as u64);
         hdr.set_mtime(now);

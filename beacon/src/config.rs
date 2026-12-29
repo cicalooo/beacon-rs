@@ -864,4 +864,14 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn apkg_config_json_is_valid() {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../packaging/apkg/CONTROL/config.json");
+        let text = fs::read_to_string(&p).expect("read APKG config.json");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&text).expect("APKG config.json must be valid JSON");
+        assert_eq!(parsed["general"]["package"], "Beacon");
+        assert_eq!(parsed["general"]["version"], "APKG_VERSION");
+    }
 }
