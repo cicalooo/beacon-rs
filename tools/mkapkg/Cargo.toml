@@ -1,0 +1,11 @@
+[package]
+name = "mkapkg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zip = { version = "2", default-features = false }
+tar = "0.4"
+flate2 = "1"
+walkdir = "2"
