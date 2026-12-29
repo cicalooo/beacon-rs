@@ -171,6 +171,9 @@ impl Thumbnailer {
 
         self.generate(out, move |mut cancel_rx, dst| async move {
             let args = vec![
+                "-hide_banner".to_string(),
+                "-loglevel".to_string(),
+                "error".to_string(),
                 "-nostdin".to_string(),
                 "-y".to_string(),
                 "-hwaccel".to_string(),
@@ -389,6 +392,9 @@ async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
 fn build_frame_args(src: &Path, seek_secs: i32, width: i32) -> Vec<String> {
     // Explicit `-hwaccel none` forces software decoding on Realtek/ASUSTOR NAS hardware.
     vec![
+        "-hide_banner".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
         "-nostdin".to_string(),
         "-y".to_string(),
         "-hwaccel".to_string(),
@@ -609,6 +615,12 @@ mod tests {
     #[test]
     fn frame_args_force_software_decoder() {
         let args = build_frame_args(Path::new("/m/a.mp4"), 5, 320);
+        assert!(args.contains(&"-hide_banner".to_string()));
+        let ll = args
+            .iter()
+            .position(|a| a == "-loglevel")
+            .expect("missing -loglevel");
+        assert_eq!(args.get(ll + 1).map(String::as_str), Some("error"));
         let idx = args
             .iter()
             .position(|a| a == "-hwaccel")

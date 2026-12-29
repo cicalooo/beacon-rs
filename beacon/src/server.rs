@@ -99,7 +99,7 @@ impl Server {
             log.clone(),
         ));
 
-        let ffmpeg_path = meta::locate_executable("ffmpeg", &cfg.meta.ffmpeg_path);
+        let ffmpeg_path = meta::resolve_opt_in_executable(&cfg.meta.ffmpeg_path);
         let thumbs = Arc::new(Thumbnailer::new(
             ffmpeg_path.clone(),
             data_dir.join("thumbs"),
@@ -107,10 +107,13 @@ impl Server {
             log.clone(),
         ));
         if let Some(ref p) = ffmpeg_path {
-            log.info("thumbnails active", &[("ffmpeg", &p.display())]);
+            log.info(
+                "thumbnails active (ffmpeg opt-in)",
+                &[("ffmpeg", &p.display())],
+            );
         } else {
-            log.warn(
-                "ffmpeg not found — thumbnails disabled; sidecar/folder poster images still used",
+            log.info(
+                "ffmpeg thumbnail generation disabled — serving sidecar/folder posters only (set [meta] ffmpeg_path to enable)",
                 &[],
             );
         }

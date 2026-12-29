@@ -1,3 +1,8 @@
+0.9.3-rs
+- Disable ffmpeg frame decoding by default (set [meta] ffmpeg_path to opt in). Beacon serves media files, sidecar subtitles, and local poster/folder artwork directly without decoding video on the NAS.
+- Add -hide_banner -loglevel error to opt-in ffmpeg calls so failures log concisely.
+- Low-memory Rust server running unprivileged under BEACON_USER (default beacon) with NO_NEW_PRIVS and best-effort Landlock read-only media access.
+
 0.9.1
 - Updating keeps your folders, server ID, library and Harbor sync data. Earlier versions lost them.
 - A new install starts with no folders. Add them in the web dashboard.

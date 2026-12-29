@@ -87,7 +87,7 @@ checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
 name = "beacon"
-version = "0.9.2-rs"
+version = "0.9.3-rs"
 dependencies = [
  "axum",
  "base64",
@@ -574,7 +574,7 @@ dependencies = [
 
 [[package]]
 name = "mkapkg"
-version = "0.9.2-rs"
+version = "0.9.3-rs"
 dependencies = [
  "flate2",
  "tar",
@@ -584,7 +584,7 @@ dependencies = [
 
 [[package]]
 name = "mkicon"
-version = "0.9.2-rs"
+version = "0.9.3-rs"
 dependencies = [
  "png",
 ]

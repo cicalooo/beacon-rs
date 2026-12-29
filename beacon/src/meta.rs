@@ -11,6 +11,32 @@ use crate::sandbox::lower_child_priority;
 pub const SUBTITLE_EXTS: &[&str] = &[".srt", ".ass", ".ssa", ".vtt", ".sub", ".smi"];
 const TAG_SEPARATORS: &[u8] = b".-_";
 
+/// Resolves an opt-in helper binary (no auto-detection). Returns `None` when empty or
+/// `"off"`/`"none"`/`"false"` (case-insensitive). Otherwise checks the literal path, then `PATH`.
+pub fn resolve_opt_in_executable(configured: &str) -> Option<PathBuf> {
+    let trimmed = configured.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("false")
+    {
+        return None;
+    }
+    let p = PathBuf::from(trimmed);
+    if is_file(&p) {
+        return Some(p);
+    }
+    if let Ok(path_env) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            let cand = dir.join(trimmed);
+            if is_file(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
 /// Locates a helper binary: configured path -> sibling of beacon executable -> PATH.
 pub fn locate_executable(name: &str, configured: &str) -> Option<PathBuf> {
     if !configured.is_empty() {
@@ -449,6 +475,24 @@ mod tests {
         if let Some(found) = p.path() {
             assert!(is_file(found));
         }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn resolve_opt_in_executable_respects_disabled_values() {
+        for v in ["", "   ", "off", "OFF", "none", "false", "/no/such/ffmpeg"] {
+            assert!(
+                resolve_opt_in_executable(v).is_none(),
+                "expected None for {v:?}"
+            );
+        }
+        let d = temp_dir("optin");
+        let fake = d.join("my-ffmpeg");
+        fs::write(&fake, b"#!/bin/sh\n").unwrap();
+        assert_eq!(
+            resolve_opt_in_executable(fake.to_str().unwrap()).as_deref(),
+            Some(fake.as_path())
+        );
         let _ = fs::remove_dir_all(&d);
     }
 }
